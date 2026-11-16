@@ -653,6 +653,21 @@ CURLcode Curl_dns_cf_add_https_resolve(struct Curl_easy *data,
                                        struct Curl_cfilter *cf,
                                        struct Curl_peer *peer)
 {
+#ifndef CURL_DISABLE_PROXY
+  struct connectdata *conn = CF_CONN(cf);
+
+  /* curl-impersonate: do not leak names through HTTPS-RR queries when
+   * resolving them is delegated to a proxy. Keep this here so both HTTPS
+   * connection setup and TLS/ECH setup obey the same policy. */
+  if(conn->socks_proxy.peer && (peer != conn->socks_proxy.peer) &&
+     ((conn->socks_proxy.proxytype == CURLPROXY_SOCKS4A) ||
+      (conn->socks_proxy.proxytype == CURLPROXY_SOCKS5_HOSTNAME)))
+    return CURLE_OK;
+
+  if(conn->http_proxy.peer && (peer != conn->http_proxy.peer))
+    return CURLE_OK;
+#endif
+
   return cf_dns_add_resolve(data, cf, peer, CURL_DNSQ_HTTPS,
                             CF_CONN(cf)->transport_wanted);
 }

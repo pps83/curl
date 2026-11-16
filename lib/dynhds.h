@@ -53,6 +53,7 @@ struct dynhds {
 
 #define DYNHDS_OPT_NONE          0U
 #define DYNHDS_OPT_LOWERCASE     (1U << 0)
+#define DYNHDS_OPT_LOWERCASE_VAL (1U << 1)
 
 /* Init for use on first time or after a reset/cleanup.
  * Allow `max_entries` headers to be added, 0 for UINT32_MAX.
@@ -73,6 +74,9 @@ uint32_t Curl_dynhds_count(struct dynhds *dynhds);
 /* Set the options to use, replacing any existing ones.
  * This will not have an effect on already existing headers. */
 void Curl_dynhds_set_opts(struct dynhds *dynhds, uint8_t opts);
+// curl-impersonate
+void Curl_dynhds_set_opt(struct dynhds *dynhds, int opt);
+void Curl_dynhds_del_opt(struct dynhds *dynhds, int opt);
 
 /* Return the n-th header entry or NULL if it does not exist. */
 struct dynhds_entry *Curl_dynhds_getn(struct dynhds *dynhds, uint32_t n);

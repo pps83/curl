@@ -1195,6 +1195,47 @@ static CURLcode set_remote_ip(struct Curl_cfilter *cf,
   return CURLE_OK;
 }
 
+/* Check native and IPv4-mapped addresses in network byte order. */
+static bool is_internal_ipv4(const unsigned char *addr)
+{
+  return (!addr[0] && !addr[1] && !addr[2] && !addr[3]) || /* 0.0.0.0/32 */
+    addr[0] == 127 ||                                      /* 127.0.0.0/8 */
+    addr[0] == 10 ||                                       /* 10.0.0.0/8 */
+    (addr[0] == 172 && addr[1] >= 16 && addr[1] <= 31) ||  /* 172.16.0.0/12 */
+    (addr[0] == 192 && addr[1] == 168) ||                  /* 192.168.0.0/16 */
+    (addr[0] == 169 && addr[1] == 254);                    /* 169.254.0.0/16 */
+}
+
+static bool is_internal_ip(const struct sockaddr *sa)
+{
+  if(sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sa4 =
+      (const struct sockaddr_in *)(const void *)sa;
+    return is_internal_ipv4((const unsigned char *)&sa4->sin_addr.s_addr);
+  }
+#ifdef USE_IPV6
+  if(sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sa6 =
+      (const struct sockaddr_in6 *)(const void *)sa;
+    const unsigned char *addr = sa6->sin6_addr.s6_addr;
+    /* ::ffff:0:0/96 - IPv4-mapped IPv6 addresses */
+    static const unsigned char mapped_prefix[12] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+    unsigned int scope;
+
+    if(!memcmp(addr, mapped_prefix, sizeof(mapped_prefix)))
+      return is_internal_ipv4(addr + sizeof(mapped_prefix));
+
+    scope = Curl_ipv6_scope(sa);
+    return scope == IPV6_SCOPE_NODELOCAL || /* ::1/128 - loopback */
+      scope == IPV6_SCOPE_UNIQUELOCAL ||    /* fc00::/7 - unique local */
+      scope == IPV6_SCOPE_LINKLOCAL;        /* fe80::/10 - link-local */
+  }
+#endif
+  return FALSE;
+}
+
 /* to figure out the type of the socket safely, remove the possibly ORed
    bits before comparing */
 static int cf_socktype(int x)
@@ -1289,6 +1330,16 @@ static CURLcode cf_socket_open(struct Curl_cfilter *cf,
   result = set_remote_ip(cf, data);
   if(result)
     goto out;
+
+  /* curl-impersonate: SSRF protection, reject internal IPs on redirect */
+  if(data->set.http_follow_mode == CURLFOLLOW_SAFE &&
+     data->state.this_is_a_follow &&
+     is_internal_ip(&ctx->addr.curl_sa_addr)) {
+    failf(data, "Redirect to internal IP %s rejected (SSRF protection)",
+          ctx->ip.remote_ip);
+    result = CURLE_COULDNT_CONNECT;
+    goto out;
+  }
 
 #ifdef USE_IPV6
   if(ctx->addr.family == AF_INET6) {
