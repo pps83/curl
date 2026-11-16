@@ -74,7 +74,25 @@
 #include "rtsp.h"
 
 #if !defined(CURL_DISABLE_HTTP) || !defined(CURL_DISABLE_SMTP) || \
-  !defined(CURL_DISABLE_IMAP)
+    !defined(CURL_DISABLE_IMAP)
+struct Curl_frzn_strs *Curl_http_request_headers(const struct Curl_easy *data)
+{
+  struct Curl_frzn_strs *head =
+    data->state.merged_headers ? data->state.merged_headers :
+    data->set.a.headers;
+
+  if(data->conn && data->conn->scheme &&
+     (data->conn->scheme->protocol & (CURLPROTO_WS | CURLPROTO_WSS)) &&
+     data->set.a.ws_headers)
+    return data->set.a.ws_headers;
+
+  if(data->conn && (Curl_conn_http_version((struct Curl_easy *)data,
+                                           data->conn) == 30) &&
+     data->set.a.http3_headers)
+    return data->set.a.http3_headers;
+
+  return head;
+}
 /*
  * checkheaders() checks the linked list of custom headers for a
  * particular header (prefix). Provide the prefix without colon!
@@ -85,12 +103,14 @@ const char *Curl_checkheaders(const struct Curl_easy *data,
                               const char *thisheader,
                               const size_t thislen)
 {
+  struct Curl_frzn_strs *headers;
   size_t i;
   DEBUGASSERT(thislen);
   DEBUGASSERT(thisheader[thislen - 1] != ':');
 
-  for(i = 0; i < Curl_frzn_strs_count(data->set.a.headers); ++i) {
-    const char *hd = Curl_frzn_strs_get_str(data->set.a.headers, i);
+  headers = Curl_http_request_headers(data);
+  for(i = 0; i < Curl_frzn_strs_count(headers); ++i) {
+    const char *hd = Curl_frzn_strs_get_str(headers, i);
     if(hd && curl_strnequal(hd, thisheader, thislen) &&
        Curl_headersep(hd[thislen]))
       return hd;
