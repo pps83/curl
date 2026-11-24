@@ -149,7 +149,7 @@ bool Curl_ssl_http3_permute_extensions(const struct Curl_easy *data)
     return TRUE;
   case CURL_HTTP3_SSL_PERMUTE_FALLBACK:
   default:
-    return data->set.ssl_permute_extensions;
+    return (bool)data->set.ssl_permute_extensions;
   }
 }
 
