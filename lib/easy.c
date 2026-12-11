@@ -792,8 +792,10 @@ CURL *curl_easy_init(void)
 {
   CURLcode result;
   struct Curl_easy *data;
+#if 0 /* CURL_IMPERSONATE is not read, see below */
   char *env_target = NULL;
   char *env_headers = NULL;
+#endif
 
   /* Make sure we inited the global SSL stuff */
   global_init_lock();
@@ -816,6 +818,11 @@ CURL *curl_easy_init(void)
     return NULL;
   }
 
+  /* Switched off on purpose. curl-impersonate reads CURL_IMPERSONATE here, so an environment variable makes every
+   * handle of the process look like a browser, and a wrong value makes curl_easy_init() fail. We do not want that:
+   * a request looks like a browser only when the program asks for it, with curl_easy_impersonate() or
+   * CURLOPT_IMPERSONATE. The code is kept as it came, not compiled. */
+#if 0
   /*
    * curl-impersonate: Hook into curl_easy_init() to set the required options
    * from an environment variable.
@@ -839,6 +846,7 @@ CURL *curl_easy_init(void)
       return NULL;
     }
   }
+#endif
 
   return data;
 }
@@ -1683,6 +1691,7 @@ void curl_easy_reset(CURL *curl)
     curlx_safefree(data->state.session_id);
 #endif
     data->master_mid = UINT32_MAX;
+#if 0 /* CURL_IMPERSONATE is not read, see curl_easy_init() */
     /* Apply environment-selected impersonation after restoring defaults. */
     {
       char *env_target = curl_getenv("CURL_IMPERSONATE");
@@ -1698,6 +1707,7 @@ void curl_easy_reset(CURL *curl)
         curlx_free(env_target);
       }
     }
+#endif
   }
 out:
   CURL_EAPI_LEAVE(&guard);
