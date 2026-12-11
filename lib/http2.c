@@ -37,6 +37,7 @@
 #include "select.h"
 #include "curlx/base64.h"
 #include "multiif.h"
+#include "ngh2_shim.h"
 #include "progress.h"
 #include "url.h"
 #include "urlapi-int.h"
@@ -46,7 +47,6 @@
 #include "bufref.h"
 #include "curlx/dynbuf.h"
 #include "headers.h"
-#include "curlx/strdup.h"
 #include "curl_share.h"
 
 #if NGHTTP2_VERSION_NUM < 0x010f00
@@ -65,13 +65,11 @@
 /* on send into TLS, we want to accumulate small frames */
 #define H2_NW_SEND_CHUNKS       1
 /* this is how much we want "in flight" for a stream, unthrottled */
-/* curl-impersonate: match Chrome's stream window. */
-#define H2_STREAM_WINDOW_SIZE_MAX   (1024 * 1024)
+#define H2_STREAM_WINDOW_SIZE_MAX   (10 * 1024 * 1024)
 /* this is how much we want "in flight" for a stream, initially, IFF
  * nghttp2 allows us to tweak the local window size. */
 #if NGHTTP2_HAS_SET_LOCAL_WINDOW_SIZE
-/* curl-impersonate: match Chrome's initial stream window. */
-#define H2_STREAM_WINDOW_SIZE_INITIAL  (1024 * 1024)
+#define H2_STREAM_WINDOW_SIZE_INITIAL  (64 * 1024)
 #else
 #define H2_STREAM_WINDOW_SIZE_INITIAL H2_STREAM_WINDOW_SIZE_MAX
 #endif
@@ -85,14 +83,13 @@
  * the overall connection. Streams might become PAUSED which will block their
  * received QUOTA in the connection window. If we run out of space, the server
  * is blocked from sending us any data. See #10988 for an issue with this. */
-/* curl-impersonate: match Chrome's connection window. */
-#define HTTP2_HUGE_WINDOW_SIZE (15 * H2_STREAM_WINDOW_SIZE_MAX)
+#define HTTP2_HUGE_WINDOW_SIZE (100 * H2_STREAM_WINDOW_SIZE_MAX)
 
-#define H2_SETTINGS_IV_LEN 8
+#define H2_SETTINGS_IV_LEN 3
 #define H2_BINSETTINGS_LEN 80
 
 struct cf_h2_ctx {
-  nghttp2_session *h2;
+  struct curl_ngh2 ngh2;
   /* The easy handle used in the current filter call, cleared at return */
   struct cf_call_data call_data;
 
@@ -166,7 +163,7 @@ static void h2_stream_ctx_free(struct h2_stream_ctx *stream)
 {
   Curl_bufq_free(&stream->sendbuf);
   Curl_h1_req_parse_free(&stream->h1);
-  Curl_dynhds_free(&stream->resp_trailers);
+  Curl_dynhds_cleanup(&stream->resp_trailers);
   free_push_headers(stream);
   curlx_free(stream);
 }
@@ -193,8 +190,7 @@ static void cf_h2_ctx_init(struct cf_h2_ctx *ctx, bool via_h1_upgrade)
 static void cf_h2_ctx_free(struct cf_h2_ctx *ctx)
 {
   if(ctx && ctx->initialized) {
-    if(ctx->h2)
-      nghttp2_session_del(ctx->h2);
+    Curl_ngh2_del(&ctx->ngh2);
     Curl_bufq_free(&ctx->inbufq);
     Curl_bufq_free(&ctx->outbufq);
     Curl_bufcp_free(&ctx->stream_bufcp);
@@ -222,72 +218,17 @@ static size_t populate_settings(nghttp2_settings_entry *iv,
                                 struct Curl_easy *data,
                                 struct cf_h2_ctx *ctx)
 {
-  /* curl-impersonate: set the HTTP/2 SETTINGS frame as instructed by the
-   * application. Format example: 1:65536;2:0;4:6291456;6:262144
-   * See https://httpwg.org/specs/rfc7540.html#SETTINGS. */
-  const char *settings = CURL_EASY_STR(data, STRING_HTTP2_SETTINGS);
-  char *copy;
-  char *setting;
-  size_t i = 0;
+  iv[0].settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS;
+  iv[0].value = Curl_multi_max_concurrent_streams(data->multi);
 
-  /* TODO: validate setting IDs and values before submitting them. */
-  /* Use Chrome's settings as the default. */
-  if(!settings)
-    settings = "1:65536;2:0;4:6291456;6:262144";
-  copy = curlx_strdup(settings);
-  if(!copy)
-    return 0;
+  iv[1].settings_id = NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE;
+  iv[1].value = cf_h2_initial_win_size(data);
+  if(ctx)
+    ctx->initial_win_size = iv[1].value;
+  iv[2].settings_id = NGHTTP2_SETTINGS_ENABLE_PUSH;
+  iv[2].value = !!data->multi->push_cb;
 
-  for(setting = strtok(copy, ";"); setting && i < H2_SETTINGS_IV_LEN;
-      setting = strtok(NULL, ";")) {
-    unsigned long value = strtoul(setting + 2, NULL, 10);
-    switch(setting[0]) {
-    case '1':
-      iv[i].settings_id = NGHTTP2_SETTINGS_HEADER_TABLE_SIZE;
-      break;
-    case '2':
-      iv[i].settings_id = NGHTTP2_SETTINGS_ENABLE_PUSH;
-      break;
-    case '3':
-      /* FIXME: We also need to notify curl_multi about this setting. */
-      iv[i].settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS;
-      break;
-    case '4':
-      iv[i].settings_id = NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE;
-      if(ctx)
-        ctx->initial_win_size = (uint32_t)value;
-      break;
-    case '5':
-      iv[i].settings_id = NGHTTP2_SETTINGS_MAX_FRAME_SIZE;
-      break;
-    case '6':
-      iv[i].settings_id = NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE;
-      break;
-    case '8':
-      /* RFC 8441 extended CONNECT. */
-      iv[i].settings_id = NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
-      break;
-    case '9':
-      /* RFC 9218 extensible priorities. */
-      iv[i].settings_id = NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES;
-      break;
-    default:
-      continue;
-    }
-    iv[i].value = (uint32_t)value;
-    i++;
-  }
-  curlx_free(copy);
-
-  /* Up to Chrome 98, the SETTINGS frame contained a randomly chosen setting
-   * number, possibly as a form of GREASE. It has since been removed.
-   *
-   * Curl_rand(data, (unsigned char *)&iv[4].settings_id,
-   *           sizeof(iv[4].settings_id));
-   * Curl_rand(data, (unsigned char *)&iv[4].value,
-   *           sizeof(iv[4].value));
-   */
-  return i;
+  return 3;
 }
 
 static ssize_t populate_binsettings(uint8_t *binsettings,
@@ -308,108 +249,11 @@ static CURLcode cf_h2_update_settings(struct cf_h2_ctx *ctx,
   nghttp2_settings_entry entry;
   entry.settings_id = NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE;
   entry.value = initial_win_size;
-  if(nghttp2_submit_settings(ctx->h2, NGHTTP2_FLAG_NONE, &entry, 1))
+  if(Curl_ngh2_submit_settings(&ctx->ngh2, NGHTTP2_FLAG_NONE, &entry, 1))
     return CURLE_SEND_ERROR;
   ctx->initial_win_size = initial_win_size;
   return CURLE_OK;
 }
-
-#if 0 /* the only call, below, is commented out */
-/* HTTP/2 priorities are deprecated, but retain this helper for Firefox
- * impersonation profiles which use the legacy priority tree. */
-static CURLcode http2_set_stream_priority(struct Curl_cfilter *cf,
-                                          struct Curl_easy *data,
-                                          int32_t stream_id,
-                                          int32_t dep_stream_id,
-                                          int32_t weight,
-                                          int exclusive)
-{
-  int rv;
-  struct cf_h2_ctx *ctx = cf->ctx;
-  nghttp2_priority_spec pri_spec;
-
-  nghttp2_priority_spec_init(&pri_spec, dep_stream_id, weight, exclusive);
-  rv = nghttp2_submit_priority(ctx->h2, NGHTTP2_FLAG_NONE,
-                               stream_id, &pri_spec);
-  if(rv) {
-    failf(data, "nghttp2_submit_priority() failed: %s(%d)",
-          nghttp2_strerror(rv), rv);
-    return CURLE_HTTP2;
-  }
-
-  return CURLE_OK;
-}
-
-/*
- * curl-impersonate: Firefox used an elaborate scheme of HTTP/2 streams to
- * split the load for HTML, JavaScript, CSS and images. It built a tree of
- * streams with different weights and communicated it to the server. Retain
- * the path even though legacy HTTP/2 priorities are deprecated.
- */
-static CURLcode http2_set_stream_priorities(struct Curl_cfilter *cf,
-                                            struct Curl_easy *data)
-{
-  CURLcode result;
-  char *copy;
-  char *stream;
-
-  if(!CURL_EASY_STR(data, STRING_HTTP2_STREAMS))
-    return CURLE_OK;
-
-  copy = curlx_strdup(CURL_EASY_STR(data, STRING_HTTP2_STREAMS));
-  if(!copy)
-    return CURLE_OUT_OF_MEMORY;
-
-  stream = copy;
-  while(stream) {
-    char *next_stream = strchr(stream, ',');
-    char *value;
-    int32_t stream_id;
-    int exclusive;
-    int32_t dep_stream_id;
-    int32_t weight;
-
-    if(next_stream)
-      *next_stream++ = '\0';
-
-    if(!*stream)
-      break;
-
-    value = strtok(stream, ":");
-    if(!value)
-      goto malformed;
-    stream_id = (int32_t)atoi(value);
-    value = strtok(NULL, ":");
-    if(!value)
-      goto malformed;
-    exclusive = atoi(value);
-    value = strtok(NULL, ":");
-    if(!value)
-      goto malformed;
-    dep_stream_id = (int32_t)atoi(value);
-    value = strtok(NULL, ":");
-    if(!value)
-      goto malformed;
-    weight = (int32_t)atoi(value);
-
-    result = http2_set_stream_priority(cf, data, stream_id, dep_stream_id,
-                                       weight, exclusive);
-    if(result) {
-      curlx_free(copy);
-      return result;
-    }
-
-    stream = next_stream;
-  }
-
-  curlx_free(copy);
-  return CURLE_OK;
-
-malformed:
-  curlx_free(copy);
-  return CURLE_BAD_FUNCTION_ARGUMENT;
-}
-#endif
 
 #define H2_STREAM_CTX(ctx, data)                                         \
   ((struct h2_stream_ctx *)(                                             \
@@ -448,7 +292,7 @@ static struct Curl_easy *cf_h2_get_stream_xfer(struct Curl_cfilter *cf,
 {
   struct cf_h2_ctx *ctx = cf->ctx;
   struct h2_stream_ctx *stream =
-    nghttp2_session_get_stream_user_data(ctx->h2, stream_id);
+    Curl_ngh2_session_get_stream_user_data(&ctx->ngh2, stream_id);
   if(pstream)
     *pstream = stream;
   if(stream && (stream->mid != UINT32_MAX)) {
@@ -474,7 +318,7 @@ static int32_t cf_h2_get_desired_local_win(struct Curl_cfilter *cf,
   if(avail < CURL_OFF_T_MAX) { /* limit in place */
     if(avail <= 0)
       return 0;
-    else if(avail < INT32_MAX)
+    else if(avail < H2_STREAM_WINDOW_SIZE_MAX)
       return (int32_t)avail;
   }
   return H2_STREAM_WINDOW_SIZE_MAX;
@@ -491,20 +335,21 @@ static CURLcode cf_h2_update_local_win(struct Curl_cfilter *cf,
   dwsize = (stream->write_paused || stream->xfer_result) ?
            0 : cf_h2_get_desired_local_win(cf, data);
   if(dwsize != stream->local_window_size) {
-    int32_t wsize = nghttp2_session_get_stream_effective_local_window_size(
-                      ctx->h2, stream->id);
+    int32_t wsize = Curl_ngh2_session_get_stream_effective_local_window_size(
+      &ctx->ngh2, stream->id);
     if(dwsize > wsize) {
-      rv = nghttp2_session_set_local_window_size(ctx->h2, NGHTTP2_FLAG_NONE,
-                                                 stream->id, dwsize);
+      rv = Curl_ngh2_session_set_local_window_size(
+        &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, dwsize);
       if(rv) {
         failf(data, "[%d] nghttp2 set_local_window_size(%d) failed: "
               "%s(%d)", stream->id, dwsize, nghttp2_strerror(rv), rv);
         return CURLE_HTTP2;
       }
-      rv = nghttp2_submit_window_update(ctx->h2, NGHTTP2_FLAG_NONE,
-                                        stream->id, dwsize - wsize);
+      /* A previous decrease may have left consumed bytes unacknowledged.
+       * With automatic updates disabled, reconsider them at the new size. */
+      rv = Curl_ngh2_session_consume(&ctx->ngh2, stream->id, 0);
       if(rv) {
-        failf(data, "[%d] nghttp2_submit_window_update() failed: "
+        failf(data, "[%d] nghttp2_session_consume() failed: "
               "%s(%d)", stream->id, nghttp2_strerror(rv), rv);
         return CURLE_HTTP2;
       }
@@ -513,8 +358,8 @@ static CURLcode cf_h2_update_local_win(struct Curl_cfilter *cf,
                   stream->id, dwsize - wsize);
     }
     else {
-      rv = nghttp2_session_set_local_window_size(ctx->h2, NGHTTP2_FLAG_NONE,
-                                                 stream->id, dwsize);
+      rv = Curl_ngh2_session_set_local_window_size(
+        &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, dwsize);
       if(rv) {
         failf(data, "[%d] nghttp2_session_set_local_window_size() failed: "
               "%s(%d)", stream->id, nghttp2_strerror(rv), rv);
@@ -548,7 +393,6 @@ static CURLcode http2_data_setup(struct Curl_cfilter *cf,
   struct cf_h2_ctx *ctx = cf->ctx;
   struct h2_stream_ctx *stream;
 
-  (void)cf;
   DEBUGASSERT(data);
 
   if(!data)
@@ -605,10 +449,10 @@ static void http2_data_done(struct Curl_cfilter *cf, struct Curl_easy *data)
   if(!stream || !ctx->initialized)
     return;
 
-  if(ctx->h2) {
+  if(Curl_ngh2_valid(&ctx->ngh2)) {
     bool flush_egress = FALSE;
     /* returns error if stream not known, which is fine here */
-    (void)nghttp2_session_set_stream_user_data(ctx->h2, stream->id, NULL);
+    (void)Curl_ngh2_session_set_stream_user_data(&ctx->ngh2, stream->id, NULL);
 
     if(!stream->closed && stream->id > 0) {
       /* RST_STREAM */
@@ -616,13 +460,13 @@ static void http2_data_done(struct Curl_cfilter *cf, struct Curl_easy *data)
                   stream->id);
       stream->closed = TRUE;
       stream->reset = TRUE;
-      nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                                stream->id, NGHTTP2_STREAM_CLOSED);
+      Curl_ngh2_submit_rst_stream(&ctx->ngh2, NGHTTP2_FLAG_NONE,
+                                  stream->id, NGHTTP2_STREAM_CLOSED);
       flush_egress = TRUE;
     }
 
     if(flush_egress) {
-      (void)nghttp2_session_send(ctx->h2);
+      (void)Curl_ngh2_session_send(&ctx->ngh2);
       (void)nw_out_flush(cf, data);
     }
   }
@@ -648,18 +492,18 @@ static int h2_client_new(struct Curl_cfilter *cf,
      HTTP field value. */
   nghttp2_option_set_no_rfc9113_leading_and_trailing_ws_validation(o, 1);
 #endif
-  rc = nghttp2_session_client_new3(&ctx->h2, cbs, cf, o, &mem);
+  rc = Curl_ngh2_session_client_new3(&ctx->ngh2, cbs, cf, o, &mem);
   nghttp2_option_del(o);
   return rc;
 }
 
 /*
- * Returns nonzero if current HTTP/2 session should be closed.
+ * Returns non-zero if current HTTP/2 session should be closed.
  */
 static int should_close_session(struct cf_h2_ctx *ctx)
 {
-  return ctx->drain_total == 0 && !nghttp2_session_want_read(ctx->h2) &&
-    !nghttp2_session_want_write(ctx->h2);
+  return ctx->drain_total == 0 && !Curl_ngh2_session_want_read(&ctx->ngh2) &&
+    !Curl_ngh2_session_want_write(&ctx->ngh2);
 }
 
 /*
@@ -676,7 +520,7 @@ static CURLcode h2_process_pending_input(struct Curl_cfilter *cf,
   ssize_t rv;
 
   while(Curl_bufq_peek(&ctx->inbufq, &buf, &blen)) {
-    rv = nghttp2_session_mem_recv(ctx->h2, (const uint8_t *)buf, blen);
+    rv = Curl_ngh2_session_mem_recv(&ctx->ngh2, (const uint8_t *)buf, blen);
     if(!curlx_sztouz(rv, &nread)) {
       failf(data, "nghttp2 recv error %zd: %s", rv, nghttp2_strerror((int)rv));
       return CURLE_RECV_ERROR;
@@ -691,13 +535,13 @@ static CURLcode h2_process_pending_input(struct Curl_cfilter *cf,
     }
   }
 
-  if(nghttp2_session_check_request_allowed(ctx->h2) == 0) {
+  if(Curl_ngh2_session_check_request_allowed(&ctx->ngh2) == 0) {
     /* No more requests are allowed in the current session, so
        the connection may not be reused. This is set when a
        GOAWAY frame has been received or when the limit of stream
        identifiers has been reached. */
     CURL_TRC_M(data, "http/2: No new requests allowed");
-    connclose(cf->conn);
+    connclose(CF_CONN(cf));
   }
 
   return CURLE_OK;
@@ -755,14 +599,14 @@ static CURLcode http2_send_ping(struct Curl_cfilter *cf,
   struct cf_h2_ctx *ctx = cf->ctx;
   int rc;
 
-  rc = nghttp2_submit_ping(ctx->h2, 0, ZERO_NULL);
+  rc = Curl_ngh2_submit_ping(&ctx->ngh2, 0, ZERO_NULL);
   if(rc) {
     failf(data, "nghttp2_submit_ping() failed: %s(%d)",
           nghttp2_strerror(rc), rc);
     return CURLE_HTTP2;
   }
 
-  rc = nghttp2_session_send(ctx->h2);
+  rc = Curl_ngh2_session_send(&ctx->ngh2);
   if(rc) {
     failf(data, "nghttp2_session_send() failed: %s(%d)",
           nghttp2_strerror(rc), rc);
@@ -888,8 +732,11 @@ static struct Curl_easy *h2_duphandle(struct Curl_cfilter *cf,
     struct h2_stream_ctx *second_stream;
     http2_data_setup(cf, second, &second_stream);
     second->state.weight = data->state.weight;
+    Curl_peer_link(&second->state.initial_origin, data->state.initial_origin);
     if(data->share)
       (void)Curl_share_easy_link(second, data->share);
+    /* Never retry this request should it fail */
+    second->set.never_retry = TRUE;
     /* copy a range of options from the parent handle */
     second->set.fwrite_func = data->set.fwrite_func;
     second->set.out = data->set.out;
@@ -984,6 +831,14 @@ static int push_promise(struct Curl_cfilter *cf,
 
   CURL_TRC_CF(data, cf, "[%d] PUSH_PROMISE received",
               frame->promised_stream_id);
+
+  /* push is never accepted on internal handles (like DoH) */
+  if(data->state.internal) {
+    struct h2_stream_ctx *stream = H2_STREAM_CTX(ctx, data);
+    if(stream)
+      free_push_headers(stream);
+    return CURL_PUSH_DENY;
+  }
   if(data->multi->push_cb) {
     struct h2_stream_ctx *stream;
     struct h2_stream_ctx *newstream;
@@ -1043,7 +898,7 @@ static int push_promise(struct Curl_cfilter *cf,
     /* approved, add to the multi handle for processing. This
      * assigns newhandle->mid. For the new `mid` we assign the
      * h2_stream instance and remember the stream_id already known. */
-    mresult = Curl_multi_add_perform(data->multi, newhandle, cf->conn);
+    mresult = Curl_multi_add_perform(data->multi, newhandle, CF_CONN(cf));
     if(mresult) {
       infof(data, "failed to add handle to multi");
       discard_newhandle(cf, newhandle);
@@ -1066,9 +921,8 @@ static int push_promise(struct Curl_cfilter *cf,
 
     CURL_TRC_CF(data, cf, "promise easy handle added to multi, mid=%u",
                 newhandle->mid);
-    rv = nghttp2_session_set_stream_user_data(ctx->h2,
-                                              newstream->id,
-                                              newstream);
+    rv = Curl_ngh2_session_set_stream_user_data(
+      &ctx->ngh2, newstream->id, newstream);
     if(rv) {
       infof(data, "failed to set user_data for stream %d",
             newstream->id);
@@ -1120,8 +974,8 @@ static void h2_xfer_write_resp(struct Curl_cfilter *cf,
     CURL_TRC_CF(data, cf, "[%d] error %d writing %zu bytes of data, "
                 "RST-ing stream",
                 stream->id, (int)stream->xfer_result, blen);
-    nghttp2_submit_rst_stream(ctx->h2, 0, stream->id,
-                              (uint32_t)NGHTTP2_ERR_CALLBACK_FAILURE);
+    Curl_ngh2_submit_rst_stream(
+      &ctx->ngh2, 0, stream->id, (uint32_t)NGHTTP2_ERR_CALLBACK_FAILURE);
   }
   else if(!stream->write_paused && Curl_xfer_write_is_paused(data)) {
     CURL_TRC_CF(data, cf, "[%d] stream output paused", stream->id);
@@ -1154,16 +1008,15 @@ static CURLcode on_stream_frame(struct Curl_cfilter *cf,
   case NGHTTP2_DATA:
     CURL_TRC_CF(data, cf, "[%d] DATA, window=%d/%d",
                 stream_id,
-                nghttp2_session_get_stream_effective_recv_data_length(
-                  ctx->h2, stream->id),
-                nghttp2_session_get_stream_effective_local_window_size(
-                  ctx->h2, stream->id));
+                Curl_ngh2_session_get_stream_effective_recv_data_length(
+                  &ctx->ngh2, stream->id),
+                Curl_ngh2_session_get_stream_effective_local_window_size(
+                  &ctx->ngh2, stream->id));
     /* If !body started on this stream, then receiving DATA is illegal. */
     if(!stream->bodystarted) {
-      rv = nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                                     stream_id, NGHTTP2_PROTOCOL_ERROR);
-
-      if(nghttp2_is_fatal(rv)) {
+      if(Curl_ngh2_is_fatal(&ctx->ngh2,
+           Curl_ngh2_submit_rst_stream(&ctx->ngh2, NGHTTP2_FLAG_NONE,
+                                       stream_id, NGHTTP2_PROTOCOL_ERROR))) {
         return CURLE_RECV_ERROR;
       }
     }
@@ -1198,15 +1051,17 @@ static CURLcode on_stream_frame(struct Curl_cfilter *cf,
     rv = push_promise(cf, data, &frame->push_promise);
     if(rv) { /* deny! */
       DEBUGASSERT((rv > CURL_PUSH_OK) && (rv <= CURL_PUSH_ERROROUT));
-      rv = nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                                     frame->push_promise.promised_stream_id,
-                                     NGHTTP2_CANCEL);
-      if(nghttp2_is_fatal(rv))
+      if(Curl_ngh2_is_fatal(&ctx->ngh2,
+           Curl_ngh2_submit_rst_stream(&ctx->ngh2, NGHTTP2_FLAG_NONE,
+             frame->push_promise.promised_stream_id, NGHTTP2_CANCEL)))
         return CURLE_SEND_ERROR;
       else if(rv == CURL_PUSH_ERROROUT) {
+        /* fail the parent transfer, not the whole session */
         CURL_TRC_CF(data, cf, "[%d] fail in PUSH_PROMISE received",
                     stream_id);
-        return CURLE_RECV_ERROR;
+        if(!stream->xfer_result)
+          stream->xfer_result = CURLE_RECV_ERROR;
+        Curl_multi_mark_dirty(data);
       }
     }
     break;
@@ -1222,8 +1077,8 @@ static CURLcode on_stream_frame(struct Curl_cfilter *cf,
     }
     else if(!Curl_bufq_is_empty(&stream->sendbuf)) {
       /* resume the potentially suspended stream */
-      rv = nghttp2_session_resume_data(ctx->h2, stream->id);
-      if(nghttp2_is_fatal(rv))
+      if(Curl_ngh2_is_fatal(&ctx->ngh2,
+           Curl_ngh2_session_resume_data(&ctx->ngh2, stream->id)))
         return CURLE_SEND_ERROR;
     }
     break;
@@ -1240,8 +1095,8 @@ static CURLcode on_stream_frame(struct Curl_cfilter *cf,
       CURL_TRC_CF(data, cf, "[%d] EOS frame with unfinished upload and "
                   "HTTP status %d, abort upload by RST",
                   stream_id, stream->status_code);
-      nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                                stream->id, NGHTTP2_STREAM_CLOSED);
+      Curl_ngh2_submit_rst_stream(
+        &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, NGHTTP2_STREAM_CLOSED);
       stream->closed = TRUE;
     }
     Curl_multi_mark_dirty(data);
@@ -1357,6 +1212,7 @@ static int on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
   struct h2_stream_ctx *stream;
   int32_t stream_id = frame->hd.stream_id;
 
+  (void)session;
   DEBUGASSERT(data);
 #ifdef CURLVERBOSE
   if(Curl_trc_cf_is_verbose(cf, data)) {
@@ -1375,10 +1231,11 @@ static int on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
     case NGHTTP2_SETTINGS: {
       if(!(frame->hd.flags & NGHTTP2_FLAG_ACK)) {
         uint32_t max_conn = ctx->max_concurrent_streams;
-        ctx->max_concurrent_streams = nghttp2_session_get_remote_settings(
-          session, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-        ctx->enable_push = nghttp2_session_get_remote_settings(
-          session, NGHTTP2_SETTINGS_ENABLE_PUSH) != 0;
+        ctx->max_concurrent_streams =
+          Curl_ngh2_session_get_remote_settings(
+            &ctx->ngh2, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+        ctx->enable_push = Curl_ngh2_session_get_remote_settings(
+          &ctx->ngh2, NGHTTP2_SETTINGS_ENABLE_PUSH) != 0;
         CURL_TRC_CF(data, cf, "[0] MAX_CONCURRENT_STREAMS: %u",
                     ctx->max_concurrent_streams);
         CURL_TRC_CF(data, cf, "[0] ENABLE_PUSH: %s",
@@ -1447,8 +1304,8 @@ static int cf_h2_on_invalid_frame_recv(nghttp2_session *session,
           stream_id, buffer, ngerr, nghttp2_strerror(ngerr));
 #endif /* CURLVERBOSE */
     if(stream) {
-      nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                                stream->id, NGHTTP2_STREAM_CLOSED);
+      Curl_ngh2_submit_rst_stream(
+        &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, NGHTTP2_STREAM_CLOSED);
       stream->error = ngerr;
       stream->closed = TRUE;
       stream->reset = TRUE;
@@ -1466,6 +1323,8 @@ static int on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
   struct cf_h2_ctx *ctx = cf->ctx;
   struct h2_stream_ctx *stream;
   struct Curl_easy *data_s;
+
+  (void)session;
   (void)flags;
 
   DEBUGASSERT(stream_id); /* should never be a zero stream ID here */
@@ -1479,7 +1338,7 @@ static int on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
        in the pipeline. Silently ignore. */
     CURL_TRC_CF(CF_DATA_CURRENT(cf), cf, "[%d] Data for unknown", stream_id);
     /* consumed explicitly as no one will read it */
-    nghttp2_session_consume(session, stream_id, len);
+    Curl_ngh2_session_consume(&ctx->ngh2, stream_id, len);
     return 0;
   }
 
@@ -1488,7 +1347,7 @@ static int on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
 
   h2_xfer_write_resp(cf, data_s, stream, (const char *)mem, len, FALSE);
 
-  nghttp2_session_consume(ctx->h2, stream_id, len);
+  Curl_ngh2_session_consume(&ctx->ngh2, stream_id, len);
   stream->nrcvd_data += (curl_off_t)len;
   return 0;
 }
@@ -1517,7 +1376,8 @@ static int on_stream_close(nghttp2_session *session, int32_t stream_id,
      * trigger DONE or DETACH events as it must. */
     CURL_TRC_CF(call_data, cf,
                 "[%d] on_stream_close, not a GOOD easy on stream", stream_id);
-    (void)nghttp2_session_set_stream_user_data(session, stream_id, NULL);
+    (void)Curl_ngh2_session_set_stream_user_data(
+      &ctx->ngh2, stream_id, NULL);
     return NGHTTP2_ERR_CALLBACK_FAILURE;
   }
   if(!stream) {
@@ -1547,7 +1407,8 @@ static int on_stream_close(nghttp2_session *session, int32_t stream_id,
   Curl_multi_mark_dirty(data_s);
 
   /* remove `stream_ctx` from the nghttp2 stream */
-  rv = nghttp2_session_set_stream_user_data(session, stream_id, NULL);
+  rv = Curl_ngh2_session_set_stream_user_data(
+    &ctx->ngh2, stream_id, NULL);
   if(rv) {
     infof(data_s, "http/2: failed to clear user_data for stream %d",
           stream_id);
@@ -1566,8 +1427,8 @@ static void cf_h2_header_error(struct Curl_cfilter *cf,
   failf(data, "Error receiving HTTP2 header: %d(%s)", (int)result,
         curl_easy_strerror(result));
   if(stream) {
-    nghttp2_submit_rst_stream(ctx->h2, NGHTTP2_FLAG_NONE,
-                              stream->id, NGHTTP2_STREAM_CLOSED);
+    Curl_ngh2_submit_rst_stream(
+      &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, NGHTTP2_STREAM_CLOSED);
     stream->closed = TRUE;
     stream->reset = TRUE;
   }
@@ -1586,6 +1447,8 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame,
   struct Curl_easy *data;
   int32_t stream_id = frame->hd.stream_id;
   CURLcode result;
+
+  (void)session;
   (void)flags;
 
   DEBUGASSERT(stream_id); /* should never be a zero stream ID here */
@@ -1624,8 +1487,8 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame,
          * PUSH_PROMISE for which the server is not authoritative as a stream
          * error of type PROTOCOL_ERROR."
          */
-        (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
-                                        stream_id, NGHTTP2_PROTOCOL_ERROR);
+        (void)Curl_ngh2_submit_rst_stream(
+          &ctx->ngh2, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_PROTOCOL_ERROR);
         rc = NGHTTP2_ERR_CALLBACK_FAILURE;
       }
       curlx_free(check);
@@ -1860,12 +1723,15 @@ static CURLcode http2_handle_stream_close(struct Curl_cfilter *cf,
   CURLcode result;
 
   *pnlen = 0;
+  if(stream->close_handled)
+    return CURLE_OK;
+
   if(stream->reset) {
     if(stream->error == NGHTTP2_REFUSED_STREAM) {
       infof(data, "HTTP/2 stream %d refused by server, try again on a new "
                   "connection", stream->id);
-      connclose(cf->conn); /* do not use this anymore */
-      data->state.refused_stream = TRUE;
+      connclose(CF_CONN(cf)); /* do not use this anymore */
+      data->req.refused_stream = TRUE;
       return CURLE_RECV_ERROR; /* trigger Curl_retry_request() later */
     }
     else if(stream->resp_hds_complete && data->req.no_body) {
@@ -1891,11 +1757,11 @@ static CURLcode http2_handle_stream_close(struct Curl_cfilter *cf,
   if(Curl_dynhds_count(&stream->resp_trailers)) {
     struct dynhds_entry *e;
     struct dynbuf dbuf;
-    size_t i;
+    uint32_t i, ntrailers = Curl_dynhds_count(&stream->resp_trailers);
 
     result = CURLE_OK;
     curlx_dyn_init(&dbuf, DYN_TRAILERS);
-    for(i = 0; i < Curl_dynhds_count(&stream->resp_trailers); ++i) {
+    for(i = 0; !result && (i < ntrailers); ++i) {
       e = Curl_dynhds_getn(&stream->resp_trailers, i);
       if(!e)
         break;
@@ -1914,7 +1780,7 @@ static CURLcode http2_handle_stream_close(struct Curl_cfilter *cf,
         break;
       result = Curl_bump_headersize(data, curlx_dyn_len(&dbuf), FALSE);
       if(result)
-        return result;
+        break;
     }
     curlx_dyn_free(&dbuf);
     if(result)
@@ -1929,26 +1795,18 @@ out:
   return result;
 }
 
-/*
- * curl-impersonate: use Chrome's default HTTP/2 stream weight instead of
- * nghttp2's default stream weight.
- */
-#define CHROME_DEFAULT_STREAM_WEIGHT  256
-#define SAFARI_DEFAULT_STREAM_WEIGHT  255
-#define FIREFOX_DEFAULT_STREAM_WEIGHT 42
-
 static int sweight_wanted(const struct Curl_easy *data)
 {
   /* 0 weight is not set by user and we take the nghttp2 default one */
   return data->set.weight ?
-    data->set.weight : CHROME_DEFAULT_STREAM_WEIGHT;
+    data->set.weight : NGHTTP2_DEFAULT_WEIGHT;
 }
 
 static int sweight_in_effect(const struct Curl_easy *data)
 {
   /* 0 weight is not set by user and we take the nghttp2 default one */
   return data->state.weight ?
-    data->state.weight : CHROME_DEFAULT_STREAM_WEIGHT;
+    data->state.weight : NGHTTP2_DEFAULT_WEIGHT;
 }
 
 /*
@@ -1957,23 +1815,12 @@ static int sweight_in_effect(const struct Curl_easy *data)
  * struct.
  */
 
-/*
- * curl-impersonate: Firefox used stream 13 as the parent of the stream which
- * fetched the main HTML resource.
- */
-#define FIREFOX_DEFAULT_STREAM_DEP 13
-
 static void h2_pri_spec(struct Curl_easy *data,
                         nghttp2_priority_spec *pri_spec)
 {
-  /* curl-impersonate: use the configured exclusive flag from data->set.
-   * The dependency ID can be changed to FIREFOX_DEFAULT_STREAM_DEP for the
-   * legacy Firefox priority path. */
-  nghttp2_priority_spec_init(pri_spec, 0,
-                             sweight_wanted(data),
-                             data->set.stream_exclusive);
-  data->state.weight = data->set.weight;
-  data->state.stream_exclusive = data->set.stream_exclusive;
+  int prio = data->set.weight;
+  nghttp2_priority_spec_init(pri_spec, 0, sweight_wanted(data), FALSE);
+  data->state.weight = prio;
 }
 
 /*
@@ -1986,34 +1833,33 @@ static CURLcode h2_progress_egress(struct Curl_cfilter *cf,
                                    struct Curl_easy *data)
 {
   struct cf_h2_ctx *ctx = cf->ctx;
-  struct h2_stream_ctx *stream = H2_STREAM_CTX(ctx, data);
   int rv = 0;
 
-  /* curl-impersonate: also detect a change to the exclusive flag. */
-  if(stream && stream->id > 0 &&
-     ((sweight_wanted(data) != sweight_in_effect(data)) ||
-      (data->set.stream_exclusive != data->state.stream_exclusive))) {
-    /* send new weight and/or dependency */
-    nghttp2_priority_spec pri_spec;
+  if(sweight_wanted(data) != sweight_in_effect(data)) {
+    struct h2_stream_ctx *stream = H2_STREAM_CTX(ctx, data);
+    if(stream && stream->id > 0 &&
+       (sweight_wanted(data) != sweight_in_effect(data))) {
+      /* send new weight and/or dependency */
+      nghttp2_priority_spec pri_spec;
 
-    h2_pri_spec(data, &pri_spec);
-    /* curl-impersonate: do not send PRIORITY frames for the main stream. */
-    if(stream->id != 1) {
+      h2_pri_spec(data, &pri_spec);
       CURL_TRC_CF(data, cf, "[%d] Queuing PRIORITY", stream->id);
       DEBUGASSERT(stream->id != -1);
-      rv = nghttp2_submit_priority(ctx->h2, NGHTTP2_FLAG_NONE,
-                                   stream->id, &pri_spec);
+      rv = Curl_ngh2_submit_priority(
+        &ctx->ngh2, NGHTTP2_FLAG_NONE, stream->id, &pri_spec);
       if(rv)
         goto out;
     }
   }
 
   ctx->nw_out_blocked = 0;
-  while(!rv && !ctx->nw_out_blocked && nghttp2_session_want_write(ctx->h2))
-    rv = nghttp2_session_send(ctx->h2);
+  while(!rv && !ctx->nw_out_blocked &&
+        Curl_ngh2_session_want_write(&ctx->ngh2))
+    rv = Curl_ngh2_session_send(&ctx->ngh2);
 
 out:
-  if(nghttp2_is_fatal(rv)) {
+  if(Curl_ngh2_is_fatal(&ctx->ngh2, rv)) {
+    VERBOSE(rv = Curl_ngh2_fatal(&ctx->ngh2));
     CURL_TRC_CF(data, cf, "nghttp2_session_send error (%s)%d",
                 nghttp2_strerror(rv), rv);
     return CURLE_SEND_ERROR;
@@ -2021,7 +1867,7 @@ out:
   /* Defer flushing during the connect phase so that the SETTINGS and
    * other initial frames are sent together with the first request.
    * Unless we are 'connect_only' where the request will never come. */
-  if(!cf->connected && !cf->conn->bits.connect_only)
+  if(!cf->connected && !CF_CONN(cf)->bits.connect_only)
     return CURLE_OK;
   return nw_out_flush(cf, data);
 }
@@ -2124,12 +1970,19 @@ static CURLcode h2_progress_ingress(struct Curl_cfilter *cf,
       return result;
     CURL_TRC_CF(data, cf, "[0] ingress: nw-in buffered %zu",
                 Curl_bufq_len(&ctx->inbufq));
+    if(ctx->sent_goaway) {
+      /* Buffered input needs another shutdown pass without a socket event. */
+      if(Curl_ngh2_session_want_read(&ctx->ngh2) &&
+         Curl_cf_def_data_pending(cf, data))
+        Curl_multi_mark_dirty(data);
+      break;
+    }
   }
 
   if(ctx->conn_closed && Curl_bufq_is_empty(&ctx->inbufq)) {
     CURL_TRC_CF(data, cf, "server closed %s",
                 ctx->rcvd_goaway ? "with GOAWAY" : "abruptly");
-    connclose(cf->conn);
+    connclose(CF_CONN(cf));
   }
 
   CURL_TRC_CF(data, cf, "[0] ingress: done");
@@ -2178,7 +2031,7 @@ static CURLcode cf_h2_recv(struct Curl_cfilter *cf, struct Curl_easy *data,
     /* Now that we transferred this to the upper layer, we report
      * the actual amount of DATA consumed to the H2 session, so
      * that it adjusts stream flow control */
-    nghttp2_session_consume(ctx->h2, stream->id, *pnread);
+    Curl_ngh2_session_consume(&ctx->ngh2, stream->id, *pnread);
     if(stream->closed) {
       CURL_TRC_CF(data, cf, "[%d] DRAIN closed stream", stream->id);
       Curl_multi_mark_dirty(data);
@@ -2194,17 +2047,23 @@ out:
     if(!CURL_REQ_WANT_SEND(data))
       Curl_multi_mark_dirty(data);
   }
-  else if(r2) {
+  else if(r2 && (result == CURLE_AGAIN)) {
+    /* Do not replace a previous error result NOR a successful result
+     * with an egress error. Example: the server might close the
+     * connection after sending the complete response with EOS
+     * and everything. Further sending may fail, but that MUST
+     * not change that we had a successful response. */
     result = r2;
   }
+
   CURL_TRC_CF(data, cf, "[%d] cf_recv(len=%zu) -> %d, %zu, "
               "window=%d/%d, connection %d/%d",
               stream->id, len, (int)result, *pnread,
-              nghttp2_session_get_stream_effective_recv_data_length(
-                ctx->h2, stream->id),
-              nghttp2_session_get_stream_effective_local_window_size(
-                ctx->h2, stream->id),
-              nghttp2_session_get_local_window_size(ctx->h2),
+              Curl_ngh2_session_get_stream_effective_recv_data_length(
+                &ctx->ngh2, stream->id),
+              Curl_ngh2_session_get_stream_effective_local_window_size(
+                &ctx->ngh2, stream->id),
+              Curl_ngh2_session_get_local_window_size(&ctx->ngh2),
               HTTP2_HUGE_WINDOW_SIZE);
 
   CF_DATA_RESTORE(cf, save);
@@ -2249,8 +2108,8 @@ static CURLcode cf_h2_body_send(struct Curl_cfilter *cf,
 
   if(eos || !Curl_bufq_is_empty(&stream->sendbuf)) {
     /* resume the potentially suspended stream */
-    int rv = nghttp2_session_resume_data(ctx->h2, stream->id);
-    if(nghttp2_is_fatal(rv))
+    if(Curl_ngh2_is_fatal(&ctx->ngh2,
+         Curl_ngh2_session_resume_data(&ctx->ngh2, stream->id)))
       return CURLE_SEND_ERROR;
   }
 
@@ -2309,15 +2168,13 @@ static CURLcode h2_submit(struct h2_stream_ctx **pstream,
   }
 
   h2_pri_spec(data, &pri_spec);
-  if(!nghttp2_session_check_request_allowed(ctx->h2))
+  if(!Curl_ngh2_session_check_request_allowed(&ctx->ngh2))
     CURL_TRC_CF(data, cf, "send request NOT allowed (via nghttp2)");
 
   /* Check the initial windows size of the transfer (rate-limits?) and
    * send an updated settings on changes from previous value. */
   initial_win_size = cf_h2_initial_win_size(data);
-  /* curl-impersonate: keep an explicitly configured SETTINGS fingerprint. */
-  if(!CURL_EASY_STR(data, STRING_HTTP2_SETTINGS) &&
-     (initial_win_size != ctx->initial_win_size)) {
+  if(initial_win_size != ctx->initial_win_size) {
     result = cf_h2_update_settings(ctx, initial_win_size);
     if(result)
       goto out;
@@ -2330,14 +2187,12 @@ static CURLcode h2_submit(struct h2_stream_ctx **pstream,
   case HTTPREQ_PUT:
     data_prd.read_callback = req_body_read_callback;
     data_prd.source.ptr = NULL;
-    stream_id = nghttp2_submit_request(
-      ctx->h2, data->set.http2_no_priority ? NULL : &pri_spec, nva, nheader,
-                                       &data_prd, stream);
+    stream_id = Curl_ngh2_submit_request(
+      &ctx->ngh2, &pri_spec, nva, nheader, &data_prd, stream);
     break;
   default:
-    stream_id = nghttp2_submit_request(
-      ctx->h2, data->set.http2_no_priority ? NULL : &pri_spec, nva, nheader,
-                                       NULL, stream);
+    stream_id = Curl_ngh2_submit_request(
+      &ctx->ngh2, &pri_spec, nva, nheader, NULL, stream);
   }
 
   if(stream_id < 0) {
@@ -2392,7 +2247,7 @@ out:
               stream ? stream->id : -1, (int)result, *pnwritten);
   curlx_safefree(nva);
   *pstream = stream;
-  Curl_dynhds_free(&h2_headers);
+  Curl_dynhds_cleanup(&h2_headers);
   return result;
 }
 
@@ -2469,9 +2324,9 @@ out:
                 "buffers %zu-%zu (stream-conn)",
                 stream->id, len, (int)result, *pnwritten,
                 stream->body_eos,
-                nghttp2_session_get_stream_remote_window_size(
-                  ctx->h2, stream->id),
-                nghttp2_session_get_remote_window_size(ctx->h2),
+                Curl_ngh2_session_get_stream_remote_window_size(
+                  &ctx->ngh2, stream->id),
+                Curl_ngh2_session_get_remote_window_size(&ctx->ngh2),
                 Curl_bufq_len(&stream->sendbuf),
                 Curl_bufq_len(&ctx->outbufq));
   }
@@ -2479,7 +2334,7 @@ out:
     CURL_TRC_CF(data, cf, "cf_send(len=%zu) -> %d, %zu, "
                 "connection-window=%d, nw_send_buffer(%zu)",
                 len, (int)result, *pnwritten,
-                nghttp2_session_get_remote_window_size(ctx->h2),
+                Curl_ngh2_session_get_remote_window_size(&ctx->ngh2),
                 Curl_bufq_len(&ctx->outbufq));
   }
   CF_DATA_RESTORE(cf, save);
@@ -2497,8 +2352,8 @@ static CURLcode cf_h2_flush(struct Curl_cfilter *cf,
   CF_DATA_SAVE(save, cf, data);
   if(stream && !Curl_bufq_is_empty(&stream->sendbuf)) {
     /* resume the potentially suspended stream */
-    int rv = nghttp2_session_resume_data(ctx->h2, stream->id);
-    if(nghttp2_is_fatal(rv)) {
+    if(Curl_ngh2_is_fatal(&ctx->ngh2,
+         Curl_ngh2_session_resume_data(&ctx->ngh2, stream->id))) {
       result = CURLE_SEND_ERROR;
       goto out;
     }
@@ -2512,16 +2367,16 @@ out:
                 "h2 windows %d-%d (stream-conn), "
                 "buffers %zu-%zu (stream-conn)",
                 stream->id, (int)result,
-                nghttp2_session_get_stream_remote_window_size(
-                  ctx->h2, stream->id),
-                nghttp2_session_get_remote_window_size(ctx->h2),
+                Curl_ngh2_session_get_stream_remote_window_size(
+                  &ctx->ngh2, stream->id),
+                Curl_ngh2_session_get_remote_window_size(&ctx->ngh2),
                 Curl_bufq_len(&stream->sendbuf),
                 Curl_bufq_len(&ctx->outbufq));
   }
   else {
     CURL_TRC_CF(data, cf, "flush -> %d, "
-                "connection-window=%d, nw_send_buffer(%zu)",
-                (int)result, nghttp2_session_get_remote_window_size(ctx->h2),
+                "connection-window=%d, nw_send_buffer(%zu)", (int)result,
+                Curl_ngh2_session_get_remote_window_size(&ctx->ngh2),
                 Curl_bufq_len(&ctx->outbufq));
   }
   CF_DATA_RESTORE(cf, save);
@@ -2538,23 +2393,24 @@ static CURLcode cf_h2_adjust_pollset(struct Curl_cfilter *cf,
   bool want_recv, want_send;
   CURLcode result = CURLE_OK;
 
-  if(!ctx->h2)
+  if(!Curl_ngh2_valid(&ctx->ngh2))
     return CURLE_OK;
 
-  sock = Curl_conn_cf_get_socket(cf, data);
+  sock = cf->chain->sock;
   Curl_pollset_check(data, ps, sock, &want_recv, &want_send);
   if(want_recv || want_send) {
     struct h2_stream_ctx *stream = H2_STREAM_CTX(ctx, data);
     bool c_exhaust, s_exhaust;
 
     CF_DATA_SAVE(save, cf, data);
-    c_exhaust = want_send && !nghttp2_session_get_remote_window_size(ctx->h2);
+    c_exhaust = want_send &&
+                !Curl_ngh2_session_get_remote_window_size(&ctx->ngh2);
     s_exhaust = want_send && stream && stream->id >= 0 &&
-                !nghttp2_session_get_stream_remote_window_size(ctx->h2,
-                                                               stream->id);
+                !Curl_ngh2_session_get_stream_remote_window_size(
+                  &ctx->ngh2, stream->id);
     want_recv = (want_recv || c_exhaust || s_exhaust);
     want_send = (!s_exhaust && want_send) ||
-                (!c_exhaust && nghttp2_session_want_write(ctx->h2)) ||
+                (!c_exhaust && Curl_ngh2_session_want_write(&ctx->ngh2)) ||
                 !Curl_bufq_is_empty(&ctx->outbufq);
 
     result = Curl_pollset_set(data, ps, sock, want_recv, want_send);
@@ -2563,9 +2419,9 @@ static CURLcode cf_h2_adjust_pollset(struct Curl_cfilter *cf,
   else if(ctx->sent_goaway && !cf->shutdown) {
     /* shutdown in progress */
     CF_DATA_SAVE(save, cf, data);
-    want_send = nghttp2_session_want_write(ctx->h2) ||
+    want_send = Curl_ngh2_session_want_write(&ctx->ngh2) ||
                 !Curl_bufq_is_empty(&ctx->outbufq);
-    want_recv = nghttp2_session_want_read(ctx->h2);
+    want_recv = Curl_ngh2_session_want_read(&ctx->ngh2);
     result = Curl_pollset_set(data, ps, sock, want_recv, want_send);
     CF_DATA_RESTORE(cf, save);
   }
@@ -2581,7 +2437,8 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
   int rc;
   nghttp2_session_callbacks *cbs = NULL;
 
-  DEBUGASSERT(!ctx->h2);
+  DEBUGASSERT(!ctx->ngh2.s);
+  DEBUGASSERT(!ctx->ngh2.fatal_rv);
   DEBUGASSERT(ctx->initialized);
 
   rc = nghttp2_session_callbacks_new(&cbs);
@@ -2637,9 +2494,9 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
     DEBUGASSERT(stream);
     stream->id = 1;
     /* queue SETTINGS frame (again) */
-    rc = nghttp2_session_upgrade2(ctx->h2, binsettings, binlen,
-                                  data->state.httpreq == HTTPREQ_HEAD,
-                                  NULL);
+    rc = Curl_ngh2_session_upgrade2(
+      &ctx->ngh2, binsettings, binlen, data->state.httpreq == HTTPREQ_HEAD,
+      NULL);
     if(rc) {
       failf(data, "nghttp2_session_upgrade2() failed: %s(%d)",
             nghttp2_strerror(rc), rc);
@@ -2647,7 +2504,8 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
       goto out;
     }
 
-    rc = nghttp2_session_set_stream_user_data(ctx->h2, stream->id, stream);
+    rc = Curl_ngh2_session_set_stream_user_data(
+      &ctx->ngh2, stream->id, stream);
     if(rc) {
       infof(data, "http/2: failed to set user_data for stream %d",
             stream->id);
@@ -2660,8 +2518,8 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
     size_t ivlen;
 
     ivlen = populate_settings(iv, data, ctx);
-    rc = nghttp2_submit_settings(ctx->h2, NGHTTP2_FLAG_NONE,
-                                 iv, ivlen);
+    rc = Curl_ngh2_submit_settings(
+      &ctx->ngh2, NGHTTP2_FLAG_NONE, iv, ivlen);
     if(rc) {
       failf(data, "nghttp2_submit_settings() failed: %s(%d)",
             nghttp2_strerror(rc), rc);
@@ -2670,35 +2528,14 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
     }
   }
 
-  {
-    /* curl-impersonate: directly change the connection window using the
-     * configured increment, with Chrome's increment as the default. */
-    int current_window = nghttp2_session_get_local_window_size(ctx->h2);
-    int window_update = data->set.http2_window_update ?
-      data->set.http2_window_update : 15663105;
-    rc = nghttp2_session_set_local_window_size(
-      ctx->h2, NGHTTP2_FLAG_NONE, 0, current_window + window_update);
-  }
+  rc = Curl_ngh2_session_set_local_window_size(
+    &ctx->ngh2, NGHTTP2_FLAG_NONE, 0, HTTP2_HUGE_WINDOW_SIZE);
   if(rc) {
     failf(data, "nghttp2_session_set_local_window_size() failed: %s(%d)",
           nghttp2_strerror(rc), rc);
     result = CURLE_HTTP2;
     goto out;
   }
-
-  /* curl-impersonate: retain the legacy Firefox stream-priority path. No
-   * current browser profile enables it, so it remains disabled by default.
-   *
-   * result = http2_set_stream_priorities(cf, data);
-   * if(result)
-   *   goto out;
-   *
-   * Firefox's first request stream followed its idle priority streams:
-   *
-   * #define FIREFOX_DEFAULT_STREAM_ID 15
-   * nghttp2_session_set_next_stream_id(ctx->h2,
-   *                                    FIREFOX_DEFAULT_STREAM_ID);
-   */
 
   /* all set, traffic will be send on connect */
   result = CURLE_OK;
@@ -2736,7 +2573,7 @@ static CURLcode cf_h2_connect(struct Curl_cfilter *cf,
 
   CF_DATA_SAVE(save, cf, data);
   DEBUGASSERT(ctx->initialized);
-  if(!ctx->h2) {
+  if(!ctx->ngh2.s) {
     result = cf_h2_ctx_open(cf, data);
     if(result)
       goto out;
@@ -2784,7 +2621,8 @@ static CURLcode cf_h2_shutdown(struct Curl_cfilter *cf,
   CURLcode result;
   int rv;
 
-  if(!cf->connected || !ctx->h2 || cf->shutdown || ctx->conn_closed) {
+  if(!cf->connected || !Curl_ngh2_valid(&ctx->ngh2) ||
+     cf->shutdown || ctx->conn_closed) {
     *done = TRUE;
     return CURLE_OK;
   }
@@ -2793,10 +2631,9 @@ static CURLcode cf_h2_shutdown(struct Curl_cfilter *cf,
 
   if(!ctx->sent_goaway) {
     ctx->sent_goaway = TRUE;
-    rv = nghttp2_submit_goaway(ctx->h2, NGHTTP2_FLAG_NONE,
-                               ctx->local_max_sid, 0,
-                               (const uint8_t *)"shutdown",
-                               sizeof("shutdown"));
+    rv = Curl_ngh2_submit_goaway(
+      &ctx->ngh2, NGHTTP2_FLAG_NONE, ctx->local_max_sid, 0,
+      (const uint8_t *)"shutdown", sizeof("shutdown"));
     if(rv) {
       failf(data, "nghttp2_submit_goaway() failed: %s(%d)",
             nghttp2_strerror(rv), rv);
@@ -2806,18 +2643,18 @@ static CURLcode cf_h2_shutdown(struct Curl_cfilter *cf,
   }
   /* GOAWAY submitted, process egress and ingress until nghttp2 is done. */
   result = CURLE_OK;
-  if(nghttp2_session_want_write(ctx->h2) ||
+  if(Curl_ngh2_session_want_write(&ctx->ngh2) ||
      !Curl_bufq_is_empty(&ctx->outbufq))
     result = h2_progress_egress(cf, data);
-  if(!result && nghttp2_session_want_read(ctx->h2))
+  if(!result && Curl_ngh2_session_want_read(&ctx->ngh2))
     result = h2_progress_ingress(cf, data, 0);
 
   if(result == CURLE_AGAIN)
     result = CURLE_OK;
 
   *done = (ctx->conn_closed ||
-           (!result && !nghttp2_session_want_write(ctx->h2) &&
-            !nghttp2_session_want_read(ctx->h2) &&
+           (!result && !Curl_ngh2_session_want_write(&ctx->ngh2) &&
+            !Curl_ngh2_session_want_read(&ctx->ngh2) &&
             Curl_bufq_is_empty(&ctx->outbufq)));
 
 out:
@@ -2834,7 +2671,7 @@ static CURLcode http2_data_pause(struct Curl_cfilter *cf,
   struct h2_stream_ctx *stream = H2_STREAM_CTX(ctx, data);
 
   DEBUGASSERT(data);
-  if(ctx && ctx->h2 && stream) {
+  if(ctx && Curl_ngh2_valid(&ctx->ngh2) && stream) {
     CURLcode result;
 
     stream->write_paused = pause;
@@ -2882,10 +2719,8 @@ static CURLcode cf_h2_cntrl(struct Curl_cfilter *cf,
     http2_data_done(cf, data);
     break;
   case CF_CTRL_CONN_INFO_UPDATE:
-    if(!cf->sockindex && cf->connected) {
-      cf->conn->httpversion_seen = 20;
-      Curl_conn_set_multiplex(cf->conn);
-    }
+    if(cf->connected)
+      Curl_conn_set_multiplex(cf->chain, 20);
     break;
   default:
     break;
@@ -2914,7 +2749,8 @@ static bool cf_h2_is_alive(struct Curl_cfilter *cf,
 
   *input_pending = FALSE;
   CF_DATA_SAVE(save, cf, data);
-  alive = (ctx && ctx->h2 && http2_connisalive(cf, data, input_pending));
+  alive = (ctx && Curl_ngh2_valid(&ctx->ngh2) &&
+           http2_connisalive(cf, data, input_pending));
   CURL_TRC_CF(data, cf, "conn alive -> %d, input_pending=%d",
               alive, *input_pending);
   CF_DATA_RESTORE(cf, save);
@@ -2946,9 +2782,10 @@ static CURLcode cf_h2_query(struct Curl_cfilter *cf,
     DEBUGASSERT(pres1);
 
     CF_DATA_SAVE(save, cf, data);
-    if(!ctx->h2 || !nghttp2_session_check_request_allowed(ctx->h2)) {
+    if(!Curl_ngh2_valid(&ctx->ngh2) ||
+       !Curl_ngh2_session_check_request_allowed(&ctx->ngh2)) {
       /* the limit is what we have in use right now */
-      effective_max = cf->conn->attached_xfers;
+      effective_max = CF_CONN(cf)->attached_xfers;
     }
     else {
       effective_max = ctx->max_concurrent_streams;
@@ -2983,7 +2820,7 @@ static CURLcode cf_h2_query(struct Curl_cfilter *cf,
 
 struct Curl_cftype Curl_cft_nghttp2 = {
   "HTTP/2",
-  CF_TYPE_MULTIPLEX | CF_TYPE_HTTP,
+  CF_TYPE_MULTIPLEX | CF_TYPE_HTTP | CF_TYPE_SAFE_EOS,
   CURL_LOG_LVL_NONE,
   cf_h2_destroy,
   cf_h2_connect,
@@ -2999,16 +2836,13 @@ struct Curl_cftype Curl_cft_nghttp2 = {
 };
 
 static CURLcode http2_cfilter_add(struct Curl_cfilter **pcf,
-                                  struct Curl_easy *data,
-                                  struct connectdata *conn,
-                                  int8_t sockindex,
+                                  struct Curl_cfchain *chain,
                                   bool via_h1_upgrade)
 {
   struct Curl_cfilter *cf = NULL;
   struct cf_h2_ctx *ctx;
   CURLcode result = CURLE_OUT_OF_MEMORY;
 
-  DEBUGASSERT(data->conn);
   ctx = curlx_calloc(1, sizeof(*ctx));
   if(!ctx)
     goto out;
@@ -3019,7 +2853,7 @@ static CURLcode http2_cfilter_add(struct Curl_cfilter **pcf,
     goto out;
 
   ctx = NULL;
-  Curl_conn_cf_add(data, conn, sockindex, cf);
+  Curl_cfchain_add(chain, cf);
 
 out:
   if(result)
@@ -3055,9 +2889,9 @@ out:
   return result;
 }
 
-bool Curl_http2_may_switch(struct Curl_easy *data)
+bool Curl_http2_may_switch_at(struct Curl_easy *data, struct Curl_cfilter *cf)
 {
-  if(Curl_conn_http_version(data, data->conn) < 20 &&
+  if(Curl_conn_cf_http_version(data, cf) < 20 &&
      (data->state.http_neg.wanted & CURL_HTTP_V2x) &&
      data->state.http_neg.h2_prior_knowledge) {
 #ifndef CURL_DISABLE_PROXY
@@ -3071,56 +2905,24 @@ bool Curl_http2_may_switch(struct Curl_easy *data)
   return FALSE;
 }
 
-CURLcode Curl_http2_switch(struct Curl_easy *data)
+CURLcode Curl_http2_switch_at(struct Curl_easy *data, struct Curl_cfilter *cf)
 {
-  struct Curl_cfilter *cf;
-  CURLcode result;
-
-  DEBUGASSERT(Curl_conn_http_version(data, data->conn) < 20);
-
-  result = http2_cfilter_add(&cf, data, data->conn, FIRSTSOCKET, FALSE);
-  if(result)
-    return result;
-  CURL_TRC_CF(data, cf, "switching connection to HTTP/2");
-
-  if(cf->next) {
-    bool done;
-    return Curl_conn_cf_connect(cf, data, &done);
-  }
-  return CURLE_OK;
+  DEBUGASSERT(Curl_conn_cf_http_version(data, cf) < 20);
+  return http2_cfilter_insert_after(cf, data, FALSE);
 }
 
-CURLcode Curl_http2_switch_at(struct Curl_cfilter *cf, struct Curl_easy *data)
-{
-  struct Curl_cfilter *cf_h2;
-  CURLcode result;
-
-  DEBUGASSERT(Curl_conn_http_version(data, data->conn) < 20);
-
-  result = http2_cfilter_insert_after(cf, data, FALSE);
-  if(result)
-    return result;
-
-  cf_h2 = cf->next;
-
-  if(cf_h2->next) {
-    bool done;
-    return Curl_conn_cf_connect(cf_h2, data, &done);
-  }
-  return CURLE_OK;
-}
-
+/* @unittest 2642 */
 CURLcode Curl_http2_upgrade(struct Curl_easy *data,
-                            struct connectdata *conn, int8_t sockindex,
                             const char *mem, size_t nread)
 {
+  struct connectdata *conn = data->conn;
   struct Curl_cfilter *cf;
   struct cf_h2_ctx *ctx;
   CURLcode result;
 
   DEBUGASSERT(Curl_conn_http_version(data, conn) < 20);
 
-  result = http2_cfilter_add(&cf, data, conn, sockindex, TRUE);
+  result = http2_cfilter_add(&cf, &conn->chain, TRUE);
   if(result)
     return result;
   CURL_TRC_CF(data, cf, "upgrading connection to HTTP/2");
@@ -3168,7 +2970,7 @@ CURLcode Curl_http2_upgrade(struct Curl_easy *data,
 bool Curl_h2_http_1_1_error(struct Curl_easy *data)
 {
   if(Curl_conn_http_version(data, data->conn) == 20) {
-    int err = Curl_conn_get_stream_error(data, data->conn, FIRSTSOCKET);
+    int err = Curl_conn_get_stream_error(data, data->conn);
     return err == NGHTTP2_HTTP_1_1_REQUIRED;
   }
   return FALSE;

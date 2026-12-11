@@ -52,8 +52,7 @@
 CURLcode Curl_vquic_tls_peer_init(struct Curl_peer *origin,
                                   struct Curl_peer *peer,
                                   struct ssl_filter_config *sslc,
-                                  struct ssl_peer *ssl_peer,
-                                  struct connectdata *conn)
+                                  struct ssl_peer *ssl_peer)
 {
   char tls_id[80];
 
@@ -70,24 +69,20 @@ CURLcode Curl_vquic_tls_peer_init(struct Curl_peer *origin,
   if(ssl_peer->origin || ssl_peer->peer)
     Curl_ssl_peer_cleanup(ssl_peer);
   return Curl_ssl_peer_init(ssl_peer, origin, peer, sslc,
-                            tls_id, TRNSPRT_QUIC, conn);
+                            tls_id, TRNSPRT_QUIC);
 }
 
 CURLcode Curl_vquic_tls_init(struct curl_tls_ctx *ctx,
                              struct Curl_cfilter *cf,
                              struct Curl_easy *data,
-                             struct cf_call_data *call_data,
                              struct ssl_peer *ssl_peer,
                              const struct alpn_spec *alpns,
                              Curl_vquic_tls_ctx_setup *cb_setup,
                              void *cb_user_data, void *ssl_user_data,
                              Curl_vquic_session_reuse_cb *session_reuse_cb)
 {
-#ifndef USE_OPENSSL
-  (void)call_data;
-#endif
 #ifdef USE_OPENSSL
-  return Curl_ossl_ctx_init(&ctx->ossl, cf, data, call_data, ssl_peer, alpns,
+  return Curl_ossl_ctx_init(&ctx->ossl, cf, data, ssl_peer, alpns,
                             cb_setup, cb_user_data, NULL, ssl_user_data,
                             session_reuse_cb);
 #elif defined(USE_GNUTLS)
@@ -107,10 +102,7 @@ CURLcode Curl_vquic_tls_init(struct curl_tls_ctx *ctx,
 void Curl_vquic_tls_cleanup(struct curl_tls_ctx *ctx)
 {
 #ifdef USE_OPENSSL
-  if(ctx->ossl.ssl)
-    SSL_free(ctx->ossl.ssl);
-  if(ctx->ossl.ssl_ctx)
-    SSL_CTX_free(ctx->ossl.ssl_ctx);
+  Curl_osslctx_cleanup(&ctx->ossl);
 #elif defined(USE_GNUTLS)
   if(ctx->gtls.session)
     gnutls_deinit(ctx->gtls.session);
@@ -172,8 +164,7 @@ CURLcode Curl_vquic_tls_verify_peer(struct curl_tls_ctx *ctx,
   result = Curl_ossl_check_peer_cert(cf, data, &ctx->ossl, peer);
 #elif defined(USE_GNUTLS)
   result = Curl_gtls_verifyserver(
-    cf, data, ctx->gtls.session, conn_config, &data->set.ssl, peer,
-    CURL_EASY_STR(data, STRING_SSL_PINNEDPUBLICKEY));
+    cf, data, ctx->gtls.session, conn_config, &data->set.ssl, peer);
 #elif defined(USE_WOLFSSL)
   (void)data;
   if(conn_config->verifyhost) {
@@ -229,7 +220,6 @@ void Curl_vquic_report_handshake(struct curl_tls_ctx *ctx,
 {
   (void)cf;
 #ifdef USE_OPENSSL
-  (void)cf;
   Curl_ossl_report_handshake(data, &ctx->ossl);
 #elif defined(USE_GNUTLS)
   Curl_gtls_report_handshake(data, &ctx->gtls);

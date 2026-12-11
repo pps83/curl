@@ -62,8 +62,6 @@
 #include "http1.h"
 #include "select.h"
 #include "sockaddr.h"
-#include "socks.h"
-#include "strcase.h"
 #include "transfer.h"
 #include "bufref.h"
 #include "vdns/cf-dns.h"
@@ -121,7 +119,6 @@ CURLcode Curl_cf_ngtcp2_ctx_init(struct cf_ngtcp2_ctx *ctx,
                                  struct Curl_peer *origin,
                                  struct Curl_peer *peer,
                                  struct ssl_filter_config *sslc,
-                                 struct connectdata *conn,
                                  cf_ngtcp2_init_h3_conn *init_h3_conn_cb)
 {
   DEBUGASSERT(!ctx->initialized);
@@ -132,11 +129,10 @@ CURLcode Curl_cf_ngtcp2_ctx_init(struct cf_ngtcp2_ctx *ctx,
   Curl_bufcp_init(&ctx->stream_bufcp, H3_STREAM_CHUNK_SIZE,
                   H3_STREAM_POOL_SPARES);
   curlx_dyn_init(&ctx->scratch, CURL_MAX_HTTP_HEADER);
-  curlx_dyn_init(&ctx->tp_raw, CURL_MAX_INPUT_LENGTH);
   Curl_u32_ptrset_init(&ctx->streams, h3_stream_set_free);
   ctx->init_h3_conn_cb = init_h3_conn_cb;
   ctx->initialized = TRUE;
-  return Curl_vquic_tls_peer_init(origin, peer, sslc, &ctx->ssl_peer, conn);
+  return Curl_vquic_tls_peer_init(origin, peer, sslc, &ctx->ssl_peer);
 }
 
 void Curl_cf_ngtcp2_ctx_cleanup(struct cf_ngtcp2_ctx *ctx)
@@ -154,10 +150,7 @@ void Curl_cf_ngtcp2_ctx_cleanup(struct cf_ngtcp2_ctx *ctx)
       nghttp3_conn_del(ctx->h3conn);
       ctx->h3conn = NULL;
     }
-    if(ctx->qconn) {
-      ngtcp2_conn_del(ctx->qconn);
-      ctx->qconn = NULL;
-    }
+    Curl_ngtcp2_conn_del(&ctx->qconn);
 #ifdef OPENSSL_QUIC_API2
     if(ctx->ossl_ctx) {
       ngtcp2_crypto_ossl_ctx_del(ctx->ossl_ctx);
@@ -166,7 +159,6 @@ void Curl_cf_ngtcp2_ctx_cleanup(struct cf_ngtcp2_ctx *ctx)
 #endif
     Curl_bufcp_free(&ctx->stream_bufcp);
     curlx_dyn_free(&ctx->scratch);
-    curlx_dyn_free(&ctx->tp_raw);
     Curl_u32_ptrset_clear(&ctx->streams);
     Curl_ssl_peer_cleanup(&ctx->ssl_peer);
     curlx_safefree(ctx->tunnel_inbuf);
@@ -200,7 +192,7 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *conn_ref)
 {
   struct Curl_cfilter *cf = conn_ref->user_data;
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
-  return ctx->qconn;
+  return Curl_ngtcp2_conn(&ctx->qconn);
 }
 
 #ifdef DEBUG_NGTCP2
@@ -215,6 +207,23 @@ static void quic_printf(void *user_data, const char *fmt, ...)
 }
 #endif
 
+static int qlog_write_all(int fd, const void *data, size_t datalen)
+{
+  const unsigned char *p = data;
+  while(datalen) {
+    ssize_t rc = write(fd, p, datalen);
+    /* File writes use errno, not the socket error code. */
+    /* !checksrc! disable ERRNOVAR 1 */
+    if(rc < 0 && errno == EINTR)
+      continue;
+    if(rc <= 0)
+      return FALSE;
+    p += rc;
+    datalen -= (size_t)rc;
+  }
+  return TRUE;
+}
+
 static void qlog_callback(void *user_data, uint32_t flags,
                           const void *data, size_t datalen)
 {
@@ -222,742 +231,20 @@ static void qlog_callback(void *user_data, uint32_t flags,
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
   (void)flags;
   if(ctx->qlogfd != -1) {
-    ssize_t rc = write(ctx->qlogfd, data, datalen);
-    if(rc == -1) {
-      /* on write error, stop further write attempts */
+    if(!qlog_write_all(ctx->qlogfd, data, datalen)) {
+      /* on write failure, stop further write attempts */
       curlx_close(ctx->qlogfd);
       ctx->qlogfd = -1;
     }
   }
 }
 
-/* Walk the filter chain to find the active socket for QUIC logging. */
-static CURLcode cf_ngtcp2_peek_socket(struct Curl_cfilter *cf,
-                                      struct Curl_easy *data,
-                                      curl_socket_t *psock,
-                                      const struct Curl_sockaddr_ex **paddr,
-                                      struct ip_quadruple *pip)
-{
-  bool got_sock = FALSE;
-  bool got_addr = FALSE;
-  bool got_ip = FALSE;
-  int dummy = 0;
-
-  if(!Curl_cf_socks_proxy_is_udp_associate(cf))
-    return Curl_cf_socket_peek(cf, data, psock, paddr, pip);
-
-  for(; cf; cf = cf->next) {
-    if(!got_sock && (psock || pip) &&
-       !Curl_cf_socket_peek(cf, data, psock, NULL, pip)) {
-      got_sock = (psock != NULL);
-      got_ip = (pip != NULL);
-    }
-    if(paddr && !got_addr) {
-      const struct Curl_sockaddr_ex *addr = NULL;
-      if(!cf->cft->query(cf, data, CF_QUERY_REMOTE_ADDR, &dummy, &addr) &&
-         addr) {
-        *paddr = addr;
-        got_addr = TRUE;
-      }
-    }
-    if((!psock || got_sock) && (!paddr || got_addr) && (!pip || got_ip))
-      return CURLE_OK;
-  }
-  return CURLE_FAILED_INIT;
-}
-
-static bool quic_has_empty_initial_scid(const char *params)
-{
-  const char *p = params;
-
-  if(!p || !*p)
-    return FALSE;
-
-  while(*p) {
-    const char *end;
-    size_t len;
-
-    while(*p == ';')
-      ++p;
-    if(!*p)
-      break;
-
-    end = strchr(p, ';');
-    len = end ? (size_t)(end - p) : strlen(p);
-    if((len == 3) && (p[0] == '1') && (p[1] == '5') && (p[2] == ':'))
-      return TRUE;
-
-    p = end ? (end + 1) : (p + len);
-  }
-
-  return FALSE;
-}
-
-/* https://www.iana.org/assignments/quic/quic.xhtml */
-static CURLcode quic_apply_transport_param(ngtcp2_transport_params *t,
-                                           uint64_t id,
-                                           uint64_t value,
-                                           bool has_value,
-                                           struct Curl_easy *data)
-{
-  switch(id) {
-  case 0x00: /* original_destination_connection_id (server only) */
-  case 0x02: /* stateless_reset_token (server only) */
-  case 0x0d: /* preferred_address (server only) */
-  case 0x10: /* retry_source_connection_id (server only) */
-  case 0x11: /* version_information (server only) */
-  case 0xff73db: /* version_information_draft (server only) */
-    failf(data, "QUIC transport param %" PRIu64 " is server-only",
-          (uint64_t)id);
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-  case 0x0f: /* initial_source_connection_id (set by library) */
-    failf(data, "QUIC transport param %" PRIu64
-          " is managed by the library", (uint64_t)id);
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-  case 0x01: /* max_idle_timeout (milliseconds) */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->max_idle_timeout = (ngtcp2_duration)value * NGTCP2_MILLISECONDS;
-    break;
-  case 0x03: /* max_udp_payload_size */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->max_udp_payload_size = value;
-    break;
-  case 0x04: /* initial_max_data */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_data = value;
-    break;
-  case 0x05: /* initial_max_stream_data_bidi_local */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_stream_data_bidi_local = value;
-    break;
-  case 0x06: /* initial_max_stream_data_bidi_remote */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_stream_data_bidi_remote = value;
-    break;
-  case 0x07: /* initial_max_stream_data_uni */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_stream_data_uni = value;
-    break;
-  case 0x08: /* initial_max_streams_bidi */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_streams_bidi = value;
-    break;
-  case 0x09: /* initial_max_streams_uni */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->initial_max_streams_uni = value;
-    break;
-  case 0x0a: /* ack_delay_exponent */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->ack_delay_exponent = value;
-    break;
-  case 0x0b: /* max_ack_delay (milliseconds) */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->max_ack_delay = (ngtcp2_duration)value * NGTCP2_MILLISECONDS;
-    break;
-  case 0x0c: /* disable_active_migration */
-    t->disable_active_migration = (uint8_t)(!has_value || value);
-    break;
-  case 0x0e: /* active_connection_id_limit */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->active_connection_id_limit = value;
-    break;
-  case 0x20: /* max_datagram_frame_size */
-    if(!has_value)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-    t->max_datagram_frame_size = value;
-    break;
-  case 0x2ab2: /* grease_quic_bit */
-    t->grease_quic_bit = (uint8_t)(!has_value || value);
-    break;
-  default:
-    infof(data, "QUIC transport param %" PRIu64
-          " is not mapped to ngtcp2_transport_params",
-          (uint64_t)id);
-    break;
-  }
-
-  return CURLE_OK;
-}
-
-#define QUIC_VARINT_MAX UINT64_C(0x3fffffffffffffff)
-#define QUIC_TP_INITIAL_SOURCE_CONNECTION_ID UINT64_C(0x0f)
-#define QUIC_TP_VERSION_INFORMATION          UINT64_C(0x11)
-#define QUIC_TP_VERSION_INFORMATION_DRAFT    UINT64_C(0xff73db)
-#define QUIC_TP_INITIAL_RTT                  UINT64_C(0x3127)
-#define QUIC_TP_GOOGLE_VERSION               UINT64_C(0x4752)
-#define QUIC_TP_GREASE_ID_BASE              UINT64_C(27)
-#define QUIC_TP_GREASE_ID_STEP              UINT64_C(31)
-#define QUIC_TP_GREASE_VALUE_MAXLEN         8
-#define QUIC_INITIAL_RTT_US_BASE             UINT64_C(333000)
-#define QUIC_INITIAL_RTT_US_JITTER           UINT64_C(50000)
-
-static uint64_t quic_initial_rtt_auto_us(struct Curl_easy *data)
-{
-  /* Use RFC9002 default initial RTT with moderate jitter for
-   * fingerprinting. */
-  uint64_t value = QUIC_INITIAL_RTT_US_BASE;
-  unsigned char rnd[2];
-  uint64_t span;
-  uint64_t off;
-
-  if(Curl_rand(data, rnd, sizeof(rnd)))
-    return value;
-
-  span = (QUIC_INITIAL_RTT_US_JITTER * 2) + 1;
-  off = ((((uint64_t)rnd[0]) << 8) | rnd[1]) % span;
-  value = (QUIC_INITIAL_RTT_US_BASE - QUIC_INITIAL_RTT_US_JITTER) + off;
-  return value;
-}
-
-static uint32_t quic_version_grease(struct Curl_easy *data)
-{
-  unsigned char rnd[4];
-  uint32_t v = 0x0a0a0a0aU;
-
-  if(Curl_rand(data, rnd, sizeof(rnd)))
-    return v;
-
-  v = (uint32_t)(((rnd[0] & 0xf0U) | 0x0aU) << 24);
-  v |= (uint32_t)(((rnd[1] & 0xf0U) | 0x0aU) << 16);
-  v |= (uint32_t)(((rnd[2] & 0xf0U) | 0x0aU) << 8);
-  v |= (uint32_t)((rnd[3] & 0xf0U) | 0x0aU);
-  return v;
-}
-
-static CURLcode quic_rand_u64(struct Curl_easy *data, uint64_t *val)
-{
-  unsigned char rnd[sizeof(uint64_t)];
-  CURLcode result;
-  size_t i;
-
-  result = Curl_rand(data, rnd, sizeof(rnd));
-  if(result)
-    return result;
-
-  *val = 0;
-  for(i = 0; i < sizeof(rnd); ++i)
-    *val = (*val << 8) | rnd[i];
-
-  return CURLE_OK;
-}
-
-static CURLcode quic_generate_grease_tp(struct Curl_easy *data,
-                                        uint64_t *pid,
-                                        unsigned char *value,
-                                        size_t *vlen)
-{
-  uint64_t n;
-  uint64_t max_n = (QUIC_VARINT_MAX - QUIC_TP_GREASE_ID_BASE) /
-                   QUIC_TP_GREASE_ID_STEP;
-  unsigned char lenrnd;
-  CURLcode result;
-
-  result = quic_rand_u64(data, &n);
-  if(result)
-    return result;
-
-  *pid = (QUIC_TP_GREASE_ID_STEP * (n % (max_n + 1))) +
-         QUIC_TP_GREASE_ID_BASE;
-
-  result = Curl_rand(data, &lenrnd, sizeof(lenrnd));
-  if(result)
-    return result;
-
-  *vlen = (size_t)(lenrnd % QUIC_TP_GREASE_VALUE_MAXLEN) + 1;
-  return Curl_rand(data, value, *vlen);
-}
-
-static CURLcode quic_permute_token_order(char **tokens, size_t ntokens,
-                                         struct Curl_easy *data)
-{
-  size_t i;
-
-  DEBUGASSERT(ntokens > 1);
-  for(i = ntokens - 1; i > 0; --i) {
-    uint64_t r;
-    size_t j;
-    char *tmp;
-    CURLcode result = quic_rand_u64(data, &r);
-    if(result)
-      return result;
-    j = (size_t)(r % (i + 1));
-    if(i == j)
-      continue;
-    tmp = tokens[i];
-    tokens[i] = tokens[j];
-    tokens[j] = tmp;
-  }
-
-  return CURLE_OK;
-}
-
-static size_t quic_varint_encode(uint8_t *buf, uint64_t value)
-{
-  if(value <= UINT64_C(0x3f)) {
-    buf[0] = (uint8_t)value;
-    return 1;
-  }
-  if(value <= UINT64_C(0x3fff)) {
-    buf[0] = (uint8_t)(0x40 | (value >> 8));
-    buf[1] = (uint8_t)value;
-    return 2;
-  }
-  if(value <= UINT64_C(0x3fffffff)) {
-    buf[0] = (uint8_t)(0x80 | (value >> 24));
-    buf[1] = (uint8_t)(value >> 16);
-    buf[2] = (uint8_t)(value >> 8);
-    buf[3] = (uint8_t)value;
-    return 4;
-  }
-  if(value <= QUIC_VARINT_MAX) {
-    buf[0] = (uint8_t)(0xc0 | (value >> 56));
-    buf[1] = (uint8_t)(value >> 48);
-    buf[2] = (uint8_t)(value >> 40);
-    buf[3] = (uint8_t)(value >> 32);
-    buf[4] = (uint8_t)(value >> 24);
-    buf[5] = (uint8_t)(value >> 16);
-    buf[6] = (uint8_t)(value >> 8);
-    buf[7] = (uint8_t)value;
-    return 8;
-  }
-  return 0;
-}
-
-static CURLcode quic_raw_append_param(struct dynbuf *raw,
-                                      uint64_t id,
-                                      uint64_t value,
-                                      bool has_value)
-{
-  uint8_t idbuf[8];
-  uint8_t lenbuf[8];
-  uint8_t valbuf[8];
-  size_t idlen;
-  size_t vlen = 0;
-  size_t lenlen;
-  CURLcode result;
-
-  idlen = quic_varint_encode(idbuf, id);
-  if(!idlen)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  if(has_value) {
-    vlen = quic_varint_encode(valbuf, value);
-    if(!vlen)
-      return CURLE_BAD_FUNCTION_ARGUMENT;
-  }
-
-  lenlen = quic_varint_encode(lenbuf, (uint64_t)vlen);
-  if(!lenlen)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  result = curlx_dyn_addn(raw, (const char *)idbuf, idlen);
-  if(result)
-    return result;
-  result = curlx_dyn_addn(raw, (const char *)lenbuf, lenlen);
-  if(result)
-    return result;
-  if(vlen) {
-    result = curlx_dyn_addn(raw, (const char *)valbuf, vlen);
-    if(result)
-      return result;
-  }
-
-  return CURLE_OK;
-}
-
-static CURLcode quic_raw_append_param_bytes(struct dynbuf *raw,
-                                            uint64_t id,
-                                            const uint8_t *value,
-                                            size_t vlen)
-{
-  uint8_t idbuf[8];
-  uint8_t lenbuf[8];
-  size_t idlen;
-  size_t lenlen;
-  CURLcode result;
-
-  if(vlen && !value)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  idlen = quic_varint_encode(idbuf, id);
-  if(!idlen)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  lenlen = quic_varint_encode(lenbuf, (uint64_t)vlen);
-  if(!lenlen)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  result = curlx_dyn_addn(raw, (const char *)idbuf, idlen);
-  if(result)
-    return result;
-  result = curlx_dyn_addn(raw, (const char *)lenbuf, lenlen);
-  if(result)
-    return result;
-  if(vlen) {
-    result = curlx_dyn_addn(raw, (const char *)value, vlen);
-    if(result)
-      return result;
-  }
-
-  return CURLE_OK;
-}
-
-static CURLcode quic_dyn_add_u32be(struct dynbuf *db, uint32_t value)
-{
-  unsigned char b[4];
-  b[0] = (unsigned char)(value >> 24);
-  b[1] = (unsigned char)(value >> 16);
-  b[2] = (unsigned char)(value >> 8);
-  b[3] = (unsigned char)value;
-  return curlx_dyn_addn(db, (const char *)b, sizeof(b));
-}
-
-static CURLcode quic_parse_version_token(const char *tok,
-                                         bool allow_grease,
-                                         struct Curl_easy *data,
-                                         uint32_t *pver)
-{
-  unsigned long long v;
-  char *end = NULL;
-
-  if(allow_grease && curl_strequal(tok, "GREASE")) {
-    *pver = quic_version_grease(data);
-    return CURLE_OK;
-  }
-
-  v = strtoull(tok, &end, 0);
-  if(!*tok || (end && *end) || (v > 0xffffffffULL))
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  *pver = (uint32_t)v;
-  return CURLE_OK;
-}
-
-static CURLcode quic_append_version_information(struct dynbuf *raw,
-                                                uint64_t id,
-                                                const char *value_str,
-                                                struct Curl_easy *data)
-{
-  struct dynbuf vb;
-  CURLcode result = CURLE_OK;
-  char *tmp;
-  char *chosen_tok;
-  char *available_list;
-  char *p;
-  char *sep;
-  size_t available_count = 0;
-  uint32_t ver;
-
-  if(!value_str || !*value_str)
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-
-  tmp = curlx_strdup(value_str);
-  if(!tmp)
-    return CURLE_OUT_OF_MEMORY;
-
-  sep = strchr(tmp, '@');
-  if(!sep || !*tmp || !*(sep + 1)) {
-    curlx_free(tmp);
-    return CURLE_BAD_FUNCTION_ARGUMENT;
-  }
-  *sep = '\0';
-  chosen_tok = tmp;
-  available_list = sep + 1;
-
-  curlx_dyn_init(&vb, 64);
-  result = quic_parse_version_token(chosen_tok, FALSE, data, &ver);
-  if(result)
-    goto out;
-  result = quic_dyn_add_u32be(&vb, ver);
-  if(result)
-    goto out;
-
-  p = available_list;
-  while(*p) {
-    char *comma = strchr(p, ',');
-    if(comma)
-      *comma = '\0';
-    result = quic_parse_version_token(p, TRUE, data, &ver);
-    if(result)
-      goto out;
-    result = quic_dyn_add_u32be(&vb, ver);
-    if(result)
-      goto out;
-    ++available_count;
-    if(!comma)
-      break;
-    if(!*(comma + 1)) {
-      result = CURLE_BAD_FUNCTION_ARGUMENT;
-      goto out;
-    }
-    p = comma + 1;
-  }
-
-  if(!available_count) {
-    result = CURLE_BAD_FUNCTION_ARGUMENT;
-    goto out;
-  }
-
-  result = quic_raw_append_param_bytes(raw, id,
-                                       (const uint8_t *)curlx_dyn_ptr(&vb),
-                                       curlx_dyn_len(&vb));
-
-out:
-  curlx_free(tmp);
-  curlx_dyn_free(&vb);
-  return result;
-}
-
-static CURLcode quic_transport_params_from_string(ngtcp2_transport_params *t,
-                                                  struct dynbuf *raw,
-                                                  const ngtcp2_cid *scid,
-                                                  struct Curl_easy *data)
-{
-  const char *params = CURL_EASY_STR(data, STRING_QUIC_TRANSPORT_PARAMETERS);
-  bool permute = Curl_ssl_http3_permute_extensions(data);
-  char *tmp;
-  char *p;
-  char **tokens = NULL;
-  size_t ntokens = 0;
-  size_t talloc = 0;
-  size_t i;
-  char *setting;
-  CURLcode result = CURLE_OK;
-
-  if(!params || !*params)
-    return CURLE_OK;
-
-  tmp = curlx_strdup(params);
-  if(!tmp)
-    return CURLE_OUT_OF_MEMORY;
-
-  p = tmp;
-  while(*p) {
-    char **newtokens;
-    size_t newalloc;
-
-    while(*p == ';')
-      ++p;
-    if(!*p)
-      break;
-
-    if(ntokens == talloc) {
-      newalloc = talloc ? (talloc * 2) : 8;
-      newtokens = curlx_realloc(tokens, newalloc * sizeof(*tokens));
-      if(!newtokens) {
-        result = CURLE_OUT_OF_MEMORY;
-        goto out;
-      }
-      tokens = newtokens;
-      talloc = newalloc;
-    }
-
-    tokens[ntokens++] = p;
-    while(*p && (*p != ';'))
-      ++p;
-    if(*p) {
-      *p = '\0';
-      ++p;
-    }
-  }
-
-  if(permute && (ntokens > 1)) {
-    result = quic_permute_token_order(tokens, ntokens, data);
-    if(result)
-      goto out;
-  }
-
-  for(i = 0; i < ntokens; ++i) {
-    char *colon;
-    char *value_str = NULL;
-    char *end = NULL;
-    uint64_t id;
-    uint64_t value = 0;
-    bool has_value = FALSE;
-    bool value_is_auto = FALSE;
-    bool value_is_empty_initial_scid = FALSE;
-    bool value_is_initial_rtt_auto = FALSE;
-    bool value_is_hex_bytes = FALSE;
-
-    setting = tokens[i];
-    colon = strchr(setting, ':');
-
-    if(curl_strequal(setting, "GREASE")) {
-      unsigned char grease_value[QUIC_TP_GREASE_VALUE_MAXLEN];
-      size_t grease_vlen;
-
-      result = quic_generate_grease_tp(data, &id, grease_value,
-                                        &grease_vlen);
-      if(result)
-        goto out;
-      result = quic_raw_append_param_bytes(raw, id, grease_value,
-                                            grease_vlen);
-      if(result)
-        goto out;
-      continue;
-    }
-
-    if(colon) {
-      *colon = '\0';
-      has_value = TRUE;
-      value_str = colon + 1;
-    }
-
-    id = strtoull(setting, &end, 10);
-    if(!*setting || (end && *end)) {
-      result = CURLE_BAD_FUNCTION_ARGUMENT;
-      goto out;
-    }
-    if(has_value) {
-      if(id == QUIC_TP_INITIAL_SOURCE_CONNECTION_ID &&
-         curl_strequal(value_str, "AUTO"))
-        value_is_auto = TRUE;
-      else if(id == QUIC_TP_INITIAL_SOURCE_CONNECTION_ID && !*value_str)
-        value_is_empty_initial_scid = TRUE;
-      else if(id == QUIC_TP_INITIAL_RTT &&
-              (curl_strequal(value_str, "AUTO") ||
-               curl_strequal(value_str, "RANDOM")))
-        value_is_initial_rtt_auto = TRUE;
-      else if(id == QUIC_TP_VERSION_INFORMATION || id == QUIC_TP_VERSION_INFORMATION_DRAFT) {
-        /* Parsed by dedicated handler below. */
-      }
-      else if(value_str[0] == '0' && (value_str[1] == 'x' ||
-                                       value_str[1] == 'X'))
-        value_is_hex_bytes = TRUE;
-      else {
-        value = strtoull(value_str, &end, 10);
-        if(!*value_str || (end && *end)) {
-          result = CURLE_BAD_FUNCTION_ARGUMENT;
-          goto out;
-        }
-      }
-    }
-
-    if(has_value && (id == QUIC_TP_VERSION_INFORMATION || id == QUIC_TP_VERSION_INFORMATION_DRAFT)) {
-      result = quic_append_version_information(raw, id, value_str, data);
-      if(result)
-        goto out;
-      continue;
-    }
-    if(id == QUIC_TP_GOOGLE_VERSION) {
-      unsigned char ver[4];
-
-      if(!has_value || (value > UINT_MAX)) {
-        failf(data, "QUIC transport param %" PRIu64
-              " requires a 32-bit version value", (uint64_t)id);
-        result = CURLE_BAD_FUNCTION_ARGUMENT;
-        goto out;
-      }
-      ver[0] = (unsigned char)(value >> 24);
-      ver[1] = (unsigned char)(value >> 16);
-      ver[2] = (unsigned char)(value >> 8);
-      ver[3] = (unsigned char)value;
-      result = quic_apply_transport_param(t, id, value, has_value, data);
-      if(result)
-        goto out;
-      result = quic_raw_append_param_bytes(raw, id, ver, sizeof(ver));
-      if(result)
-        goto out;
-      continue;
-    }
-
-    if(value_is_auto) {
-      if(!scid) {
-        failf(data, "QUIC transport param 15:AUTO has no local SCID pointer");
-        result = CURLE_BAD_FUNCTION_ARGUMENT;
-        goto out;
-      }
-      result = quic_raw_append_param_bytes(raw, id,
-                                           (const uint8_t *)scid->data,
-                                           scid->datalen);
-      if(result)
-        goto out;
-      continue;
-    }
-    if(value_is_empty_initial_scid) {
-      result = quic_raw_append_param_bytes(raw, id, NULL, 0);
-      if(result)
-        goto out;
-      continue;
-    }
-    if(value_is_hex_bytes) {
-      const char *hex = value_str + 2; /* skip "0x" */
-      size_t hex_len = strlen(hex);
-      size_t byte_len;
-      unsigned char *bytes;
-      size_t j;
-
-      if((hex_len == 0) || (hex_len % 2 != 0)) {
-        failf(data, "QUIC transport param %" PRIu64
-              " has invalid hex value", (uint64_t)id);
-        result = CURLE_BAD_FUNCTION_ARGUMENT;
-        goto out;
-      }
-      byte_len = hex_len / 2;
-      bytes = curlx_malloc(byte_len);
-      if(!bytes) {
-        result = CURLE_OUT_OF_MEMORY;
-        goto out;
-      }
-      for(j = 0; j < byte_len; j++) {
-        unsigned int byte_val;
-        if(sscanf(hex + 2 * j, "%2x", &byte_val) != 1) {
-          curlx_free(bytes);
-          failf(data, "QUIC transport param %" PRIu64
-                " has invalid hex value", (uint64_t)id);
-          result = CURLE_BAD_FUNCTION_ARGUMENT;
-          goto out;
-        }
-        bytes[j] = (unsigned char)byte_val;
-      }
-      result = quic_raw_append_param_bytes(raw, id, bytes, byte_len);
-      curlx_free(bytes);
-      if(result)
-        goto out;
-      continue;
-    }
-    if(value_is_initial_rtt_auto)
-      value = quic_initial_rtt_auto_us(data);
-
-    if(id > QUIC_VARINT_MAX || (has_value && value > QUIC_VARINT_MAX)) {
-      failf(data, "QUIC transport param value exceeds varint range");
-      result = CURLE_BAD_FUNCTION_ARGUMENT;
-      goto out;
-    }
-
-    result = quic_apply_transport_param(t, id, value, has_value, data);
-    if(result)
-      goto out;
-    result = quic_raw_append_param(raw, id, value, has_value);
-    if(result)
-      goto out;
-  }
-
-out:
-  curlx_free(tokens);
-  curlx_free(tmp);
-  return result;
-}
-
-
-static CURLcode quic_settings(struct cf_ngtcp2_ctx *ctx,
-                              struct Curl_easy *data,
-                              struct cf_ngtcp2_io_ctx *pktx)
+static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+                          struct Curl_easy *data,
+                          struct cf_ngtcp2_io_ctx *pktx)
 {
   ngtcp2_settings *s = &ctx->settings;
   ngtcp2_transport_params *t = &ctx->transport_params;
-  CURLcode result;
 
   ngtcp2_settings_default(s);
   ngtcp2_transport_params_default(t);
@@ -973,37 +260,24 @@ static CURLcode quic_settings(struct cf_ngtcp2_ctx *ctx,
   s->max_window = H3_CONN_WINDOW_SIZE_MAX;
   s->max_stream_window = 0; /* disable ngtcp2 auto-tuning of window */
   s->no_pmtud = FALSE;
-  if(data->set.quic_initial_packet_number < 0) {
-    unsigned char r[2];
-
-    result = Curl_rand(data, r, sizeof(r));
-    if(result)
-      return result;
-    /* Match Neqo's biased random distribution in the range 1..1024. */
-    s->initial_pkt_num = (uint32_t)(r[0] & 0x1f) +
-      ((uint32_t)(r[1] > 224 ? r[1] - 224 : 0) << 5) + 1;
-  }
-  else
-    s->initial_pkt_num = (uint32_t)data->set.quic_initial_packet_number;
 #ifdef NGTCP2_SETTINGS_V3
   /* try ten times the ngtcp2 defaults here for problems with Caddy */
   s->glitch_ratelim_burst = 1000 * 10;
   s->glitch_ratelim_rate = 33 * 10;
 #endif
+  /* We do not allow the server to open bidi streams to us */
+  t->initial_max_streams_bidi = 0;
+  t->initial_max_stream_data_bidi_remote = 0;
+  /* remote uni streams have a limit which is 3 for HTTP/3 */
+  t->initial_max_streams_uni = QUIC_UNI_STREAM_MAX;
+  t->initial_max_stream_data_uni = QUIC_UNI_STREAM_WIN_SIZE;
+  /* Initial windows sizes for stream we open */
   t->initial_max_data = s->max_window;
   t->initial_max_stream_data_bidi_local = H3_STREAM_WINDOW_SIZE_INITIAL;
-  t->initial_max_stream_data_bidi_remote = H3_STREAM_WINDOW_SIZE_INITIAL;
-  t->initial_max_stream_data_uni = t->initial_max_data;
-  t->initial_max_streams_bidi = QUIC_MAX_STREAMS;
-  t->initial_max_streams_uni = QUIC_MAX_STREAMS;
   t->max_idle_timeout = 0; /* no idle timeout from our side */
   if(ctx->qlogfd != -1) {
     s->qlog_write = qlog_callback;
   }
-  curlx_dyn_reset(&ctx->tp_raw);
-  result = quic_transport_params_from_string(t, &ctx->tp_raw, &ctx->scid,
-                                             data);
-  return result;
 }
 
 #if defined(_MSC_VER) && defined(_DLL)
@@ -1036,7 +310,7 @@ static int cb_ngtcp2_handshake_completed(ngtcp2_conn *tconn, void *user_data)
 #ifdef CURLVERBOSE
   if(Curl_trc_is_verbose(data)) {
     const ngtcp2_transport_params *rp;
-    rp = ngtcp2_conn_get_remote_transport_params(ctx->qconn);
+    rp = Curl_ngtcp2_conn_get_remote_transport_params(&ctx->qconn);
     CURL_TRC_CF(data, cf, "handshake complete after %" FMT_TIMEDIFF_T
                 "ms, remote transport[max_udp_payload=%" PRIu64
                 ", initial_max_data=%" PRIu64 "]",
@@ -1061,7 +335,7 @@ static int cb_ngtcp2_handshake_completed(ngtcp2_conn *tconn, void *user_data)
 
 #if NGTCP2_VERSION_NUM >= 0x011700
     ctx->earlydata_accepted =
-      !ngtcp2_conn_get_tls_early_data_rejected2(ctx->qconn);
+      !Curl_ngtcp2_conn_get_tls_early_data_rejected2(&ctx->qconn);
 #else /* older NGTCP2 */
     {
 #if defined(USE_OPENSSL) && defined(HAVE_OPENSSL_EARLYDATA)
@@ -1107,6 +381,7 @@ static int cb_recv_stream_data(ngtcp2_conn *tconn, uint32_t flags,
   struct Curl_easy *data =
     Curl_cf_ngtcp2_get_xfer(cf, stream_user_data, &stream);
 
+  (void)tconn;
   (void)offset;
   rc = nghttp3_conn_read_stream(ctx->h3conn, stream_id, buf, buflen, fin);
   if(rc < 0) {
@@ -1122,8 +397,9 @@ static int cb_recv_stream_data(ngtcp2_conn *tconn, uint32_t flags,
     /* number of bytes inside buflen which consists of framing overhead
      * including QPACK HEADERS. In other words, it does not consume payload of
      * DATA frame. */
-    ngtcp2_conn_extend_max_stream_offset(tconn, stream_id, nconsumed);
-    ngtcp2_conn_extend_max_offset(tconn, nconsumed);
+    Curl_ngtcp2_conn_extend_max_stream_offset(&ctx->qconn, stream_id,
+                                              nconsumed);
+    Curl_ngtcp2_conn_extend_max_offset(&ctx->qconn, nconsumed);
     if(stream) {
       stream->rx_offset += nconsumed;
       stream->rx_offset_max += nconsumed;
@@ -1181,15 +457,21 @@ static int cb_stream_close(ngtcp2_conn *tconn, uint32_t flags,
     return NGTCP2_ERR_CALLBACK_FAILURE;
   }
 
+  /* We start with 3 uni streams the server might open to us. If
+   * it closes one, we give it credit for a new one. */
+  if(!ngtcp2_is_bidi_stream(stream_id) &&
+     !ngtcp2_conn_is_local_stream(tconn, stream_id))
+    ngtcp2_conn_extend_max_streams_uni(tconn, 1);
+
   return 0;
 }
 
 #ifdef NGTCP2_CALLBACKS_V5  /* ngtcp2 v1.25.0+ */
 static int cb_stream_close2(ngtcp2_conn *tconn, uint32_t flags,
-                           int64_t stream_id,
-                           uint64_t rx_app_error_code,
-                           uint64_t tx_app_error_code,
-                           void *user_data, void *stream_user_data)
+                            int64_t stream_id,
+                            uint64_t rx_app_error_code,
+                            uint64_t tx_app_error_code,
+                            void *user_data, void *stream_user_data)
 {
   struct Curl_cfilter *cf = user_data;
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
@@ -1215,6 +497,12 @@ static int cb_stream_close2(ngtcp2_conn *tconn, uint32_t flags,
     Curl_cf_ngtcp2_h3_err_set(cf, data, rv);
     return NGTCP2_ERR_CALLBACK_FAILURE;
   }
+
+  /* We start with 3 uni streams the server might open to us. If
+   * it closes one, we give it credit for a new one. */
+  if(!ngtcp2_is_bidi_stream(stream_id) &&
+     !ngtcp2_conn_is_local_stream(tconn, stream_id))
+    ngtcp2_conn_extend_max_streams_uni(tconn, 1);
 
   return 0;
 }
@@ -1317,7 +605,7 @@ static void cb_rand(uint8_t *dest, size_t destlen,
   }
 }
 
-/* for ngtcp2 <v1.22.0 */
+/* for ngtcp2 <1.22.0 */
 static int cb_get_new_connection_id(ngtcp2_conn *tconn, ngtcp2_cid *cid,
                                     uint8_t *token, size_t cidlen,
                                     void *user_data)
@@ -1338,7 +626,7 @@ static int cb_get_new_connection_id(ngtcp2_conn *tconn, ngtcp2_cid *cid,
   return 0;
 }
 
-#ifdef NGTCP2_CALLBACKS_V3  /* ngtcp2 v1.22.0+ */
+#ifdef NGTCP2_CALLBACKS_V3  /* ngtcp2 1.22.0+ */
 static int cb_get_new_connection_id2(
   ngtcp2_conn *tconn, ngtcp2_cid *cid,
   struct ngtcp2_stateless_reset_token *token, size_t cidlen, void *user_data)
@@ -1402,7 +690,7 @@ static ngtcp2_callbacks ng_callbacks = {
   cb_extend_max_local_streams_bidi,
   NULL, /* extend_max_local_streams_uni */
   cb_rand,
-  cb_get_new_connection_id, /* for ngtcp2 <v1.22.0 */
+  cb_get_new_connection_id, /* for ngtcp2 <1.22.0 */
   NULL, /* remove_connection_id */
   ngtcp2_crypto_update_key_cb, /* update_key */
   NULL, /* path_validation */
@@ -1425,10 +713,10 @@ static ngtcp2_callbacks ng_callbacks = {
   cb_recv_rx_key,
   NULL, /* recv_tx_key */
   NULL, /* early_data_rejected */
-#ifdef NGTCP2_CALLBACKS_V2  /* ngtcp2 v1.14.0+ */
+#ifdef NGTCP2_CALLBACKS_V2  /* ngtcp2 1.14.0+ */
   NULL, /* begin_path_validation */
 #endif
-#ifdef NGTCP2_CALLBACKS_V3  /* ngtcp2 v1.22.0+ */
+#ifdef NGTCP2_CALLBACKS_V3  /* ngtcp2 1.22.0+ */
   NULL, /* recv_stateless_reset2 */
   cb_get_new_connection_id2, /* get_new_connection_id2 */
   NULL, /* dcid_status2 */
@@ -1471,8 +759,8 @@ static int quic_ossl_new_session_cb(SSL *ssl, SSL_SESSION *ssl_sessionid)
     ngtcp2_ssize tplen;
     uint8_t tpbuf[256];
 
-    tplen = ngtcp2_conn_encode_0rtt_transport_params(ctx->qconn, tpbuf,
-                                                     sizeof(tpbuf));
+    tplen = Curl_ngtcp2_conn_encode_0rtt_transport_params(
+      &ctx->qconn, tpbuf, sizeof(tpbuf));
     if(tplen < 0)
       CURL_TRC_CF(data, cf, "error encoding 0RTT transport data: %s",
                   ngtcp2_strerror((int)tplen));
@@ -1543,8 +831,8 @@ static int quic_gtls_handshake_cb(gnutls_session_t session, unsigned int htype,
       unsigned char *quic_tp = NULL;
       size_t quic_tp_len = 0;
 
-      tplen = ngtcp2_conn_encode_0rtt_transport_params(ctx->qconn, tpbuf,
-                                                       sizeof(tpbuf));
+      tplen = Curl_ngtcp2_conn_encode_0rtt_transport_params(
+        &ctx->qconn, tpbuf, sizeof(tpbuf));
       if(tplen < 0)
         CURL_TRC_CF(data, cf, "error encoding 0RTT transport data: %s",
                     ngtcp2_strerror((int)tplen));
@@ -1582,8 +870,8 @@ static int wssl_quic_new_session_cb(WOLFSSL *ssl, WOLFSSL_SESSION *session)
       unsigned char *quic_tp = NULL;
       size_t quic_tp_len = 0;
 
-      tplen = ngtcp2_conn_encode_0rtt_transport_params(ctx->qconn, tpbuf,
-                                                       sizeof(tpbuf));
+      tplen = Curl_ngtcp2_conn_encode_0rtt_transport_params(
+        &ctx->qconn, tpbuf, sizeof(tpbuf));
       if(tplen < 0)
         CURL_TRC_CF(data, cf, "error encoding 0RTT transport data: %s",
                     ngtcp2_strerror((int)tplen));
@@ -1693,8 +981,8 @@ static CURLcode cf_ngtcp2_on_session_reuse(struct Curl_cfilter *cf,
   }
   else {
     int rv;
-    rv = ngtcp2_conn_decode_and_set_0rtt_transport_params(
-      ctx->qconn, (const uint8_t *)scs->quic_tp, scs->quic_tp_len);
+    rv = Curl_ngtcp2_conn_decode_and_set_0rtt_transport_params(
+      &ctx->qconn, (const uint8_t *)scs->quic_tp, scs->quic_tp_len);
     if(rv)
       CURL_TRC_CF(data, cf, "no early data, failed to set 0RTT transport "
                   "parameters: %s", ngtcp2_strerror(rv));
@@ -1734,60 +1022,31 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
   int rc;
   int rv;
   CURLcode result;
-  const char *cid_profile = CURL_EASY_STR(data, STRING_QUIC_CID_LENGTH);
-  size_t dcidlen = NGTCP2_MAX_CIDLEN;
-  size_t scidlen = NGTCP2_MAX_CIDLEN;
   const struct Curl_sockaddr_ex *sockaddr = NULL;
   int qfd;
-  static const struct alpn_spec ALPN_SPEC_H3 = { { "h3" }, 1 };
+  static const struct alpn_spec ALPN_SPEC_H3 = { { "h3", "h3-29" }, 2 };
 
   DEBUGASSERT(ctx->initialized);
-  if(cid_profile) {
-    if(!strcmp(cid_profile, "webkit")) {
-      dcidlen = 8;
-      scidlen = 0;
-    }
-    else if(!strcmp(cid_profile, "firefox")) {
-      unsigned char v;
-
-      result = Curl_rand(data, &v, sizeof(v));
-      if(result)
-        return result;
-      dcidlen = 5 + (v & (v >> 4));
-      if(dcidlen < 8)
-        dcidlen = 8;
-      scidlen = 3;
-    }
-  }
-
-  ctx->dcid.datalen = dcidlen;
-  result = Curl_rand(data, ctx->dcid.data, ctx->dcid.datalen);
+  ctx->dcid.datalen = NGTCP2_MAX_CIDLEN;
+  result = Curl_rand(data, ctx->dcid.data, NGTCP2_MAX_CIDLEN);
   if(result)
     return result;
 
-  ctx->scid.datalen = scidlen;
-  if(!cid_profile && quic_has_empty_initial_scid(
-       CURL_EASY_STR(data, STRING_QUIC_TRANSPORT_PARAMETERS)))
-    ctx->scid.datalen = 0;
-  if(ctx->scid.datalen) {
-    result = Curl_rand(data, ctx->scid.data, ctx->scid.datalen);
-    if(result)
-      return result;
-  }
+  ctx->scid.datalen = NGTCP2_MAX_CIDLEN;
+  result = Curl_rand(data, ctx->scid.data, NGTCP2_MAX_CIDLEN);
+  if(result)
+    return result;
 
-  (void)Curl_qlogdir(data, ctx->scid.data, ctx->scid.datalen, &qfd);
+  (void)Curl_qlogdir(data, ctx->scid.data, NGTCP2_MAX_CIDLEN, &qfd);
   ctx->qlogfd = qfd; /* -1 if failure above */
-  result = quic_settings(ctx, data, pktx);
-  if(result)
-    return result;
+  quic_settings(ctx, data, pktx);
 
   result = Curl_vquic_ctx_init(data, &ctx->q);
   if(result)
     return result;
 
   /* Query socket and remote address from sub-chain */
-  if(cf_ngtcp2_peek_socket(cf->next, data, &ctx->q.sockfd,
-                           &sockaddr, NULL)) {
+  if(Curl_cf_socket_peek(cf->next, data, &ctx->q.sockfd, &sockaddr, NULL)) {
     /* No direct socket - must be tunneled QUIC (CONNECT-UDP through proxy) */
     ctx->q.sockfd = CURL_SOCKET_BAD;
   }
@@ -1806,7 +1065,6 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
     ngtcp2_addr_init(&ctx->connected_path.remote,
                      &sockaddr->curl_sa_addr, (socklen_t)sockaddr->addrlen);
   }
-
   else {
     /* Tunneled QUIC (e.g. CONNECT-UDP): get remote address
        from the connected filter below */
@@ -1841,31 +1099,18 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
                      (socklen_t)remote->addrlen);
   }
 
-  rc = ngtcp2_conn_client_new(&ctx->qconn, &ctx->dcid, &ctx->scid,
-                              &ctx->connected_path,
-                              NGTCP2_PROTO_VER_V1, &ng_callbacks,
-                              &ctx->settings, &ctx->transport_params,
-                              Curl_ngtcp2_mem(), cf);
+  rc = Curl_ngtcp2_conn_client_new(&ctx->qconn, &ctx->dcid, &ctx->scid,
+                                    &ctx->connected_path,
+                                    NGTCP2_PROTO_VER_V1, &ng_callbacks,
+                                    &ctx->settings, &ctx->transport_params,
+                                    Curl_ngtcp2_mem(), cf);
   if(rc)
     return CURLE_QUIC_CONNECT_ERROR;
 
   ctx->conn_ref.get_conn = get_conn;
   ctx->conn_ref.user_data = cf;
 
-  if(curlx_dyn_len(&ctx->tp_raw)) {
-    ngtcp2_transport_params_raw raw = {
-      (const uint8_t *)curlx_dyn_ptr(&ctx->tp_raw),
-      curlx_dyn_len(&ctx->tp_raw)
-    };
-    rc = ngtcp2_conn_set_local_transport_params_raw(ctx->qconn, &raw);
-    if(rc) {
-      failf(data, "error setting local QUIC transport params: %s",
-            ngtcp2_strerror(rc));
-      return CURLE_QUIC_CONNECT_ERROR;
-    }
-  }
-
-  result = Curl_vquic_tls_init(&ctx->tls, cf, data, &ctx->call_data,
+  result = Curl_vquic_tls_init(&ctx->tls, cf, data,
                                &ctx->ssl_peer, &ALPN_SPEC_H3,
                                cf_ngtcp2_tls_ctx_setup, &ctx->tls,
                                &ctx->conn_ref,
@@ -1878,24 +1123,24 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
     failf(data, "ngtcp2_crypto_ossl_ctx_new failed");
     return CURLE_FAILED_INIT;
   }
-  ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->ossl_ctx);
+  Curl_ngtcp2_conn_set_tls_native_handle(&ctx->qconn, ctx->ossl_ctx);
   if(ngtcp2_crypto_ossl_configure_client_session(ctx->tls.ossl.ssl) != 0) {
     failf(data, "ngtcp2_crypto_ossl_configure_client_session failed");
     return CURLE_FAILED_INIT;
   }
 #elif defined(USE_OPENSSL)
   SSL_set_quic_use_legacy_codepoint(ctx->tls.ossl.ssl, 0);
-  ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->tls.ossl.ssl);
+  Curl_ngtcp2_conn_set_tls_native_handle(&ctx->qconn, ctx->tls.ossl.ssl);
 #elif defined(USE_GNUTLS)
-  ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->tls.gtls.session);
+  Curl_ngtcp2_conn_set_tls_native_handle(&ctx->qconn, ctx->tls.gtls.session);
 #elif defined(USE_WOLFSSL)
-  ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->tls.wssl.ssl);
+  Curl_ngtcp2_conn_set_tls_native_handle(&ctx->qconn, ctx->tls.wssl.ssl);
 #else
 #error "ngtcp2 TLS backend not defined"
 #endif
 
 #if defined(USE_OPENSSL) && defined(HAVE_OPENSSL_EARLYDATA) && \
-    defined(OPENSSL_QUIC_API2)
+  defined(OPENSSL_QUIC_API2)
   /* We need to tell OpenSSL to *really* use Early Data for QUIC and
    * this only works *after* ngtcp2 has tweaked all SSL parameters,
    * otherwise OpenSSL does not accept it. */
@@ -1935,7 +1180,7 @@ CURLcode Curl_cf_ngtcp2_cmn_connect(struct Curl_cfilter *cf,
   *done = FALSE;
 
   if(Curl_ssl_need_httpsrr(cf) &&
-     !Curl_conn_dns_resolved_https(data, cf->sockindex, ctx->ssl_peer.peer)) {
+     !Curl_dns_cf_resolved_https(data, cf, ctx->ssl_peer.peer)) {
     CURL_TRC_CF(data, cf, "need HTTPS-RR, delaying connect");
     return CURLE_OK;
   }
@@ -1943,7 +1188,7 @@ CURLcode Curl_cf_ngtcp2_cmn_connect(struct Curl_cfilter *cf,
   Curl_cf_ngtcp2_io_ctx_init(&pktx, cf, data);
   CF_DATA_SAVE(save, cf, data);
 
-  if(!ctx->qconn) {
+  if(!Curl_ngtcp2_conn(&ctx->qconn)) {
     ctx->started_at = *Curl_pgrs_now(data);
     result = cf_connect_start(cf, data, &pktx);
     if(result)
@@ -1965,7 +1210,7 @@ CURLcode Curl_cf_ngtcp2_cmn_connect(struct Curl_cfilter *cf,
   if(result)
     goto out;
 
-  if(ngtcp2_conn_get_handshake_completed(ctx->qconn)) {
+  if(Curl_ngtcp2_conn_get_handshake_completed(&ctx->qconn)) {
     result = ctx->tls_vrfy_result;
     if(!result) {
       CURL_TRC_CF(data, cf, "peer verified");
@@ -1977,10 +1222,10 @@ CURLcode Curl_cf_ngtcp2_cmn_connect(struct Curl_cfilter *cf,
 out:
   if(ctx->tls_vrfy_result)
     result = ctx->tls_vrfy_result;
-  if(ctx->qconn &&
+  if(Curl_ngtcp2_conn(&ctx->qconn) &&
      ((result == CURLE_RECV_ERROR) || (result == CURLE_SEND_ERROR)) &&
-     ngtcp2_conn_in_draining_period(ctx->qconn)) {
-    const ngtcp2_ccerr *cerr = ngtcp2_conn_get_ccerr(ctx->qconn);
+     Curl_ngtcp2_conn_in_draining_period(&ctx->qconn)) {
+    const ngtcp2_ccerr *cerr = Curl_ngtcp2_conn_get_ccerr(&ctx->qconn);
 
     result = CURLE_COULDNT_CONNECT;
     if(cerr) {
@@ -2012,13 +1257,13 @@ out:
       /* Direct UDP socket - get IP info for error reporting */
       struct ip_quadruple ip;
 
-      if(!cf_ngtcp2_peek_socket(cf->next, data, NULL, NULL, &ip))
+      if(!Curl_cf_socket_peek(cf->next, data, NULL, NULL, &ip))
         infof(data, "QUIC connect to %s port %u failed: %s",
               ip.remote_ip, ip.remote_port, curl_easy_strerror(result));
     }
   }
 #endif
-  if(!result && ctx->qconn) {
+  if(!result && Curl_ngtcp2_conn(&ctx->qconn)) {
     result = Curl_cf_ngtcp2_cmn_set_expiry(cf, data, &pktx);
   }
   if(result || *done)
@@ -2035,7 +1280,7 @@ CURLcode Curl_cf_ngtcp2_cmn_shutdown(struct Curl_cfilter *cf,
   struct cf_ngtcp2_io_ctx pktx;
   CURLcode result = CURLE_OK;
 
-  if(cf->shutdown || !ctx->qconn) {
+  if(cf->shutdown || !Curl_ngtcp2_conn(&ctx->qconn)) {
     *done = TRUE;
     return CURLE_OK;
   }
@@ -2056,7 +1301,9 @@ CURLcode Curl_cf_ngtcp2_cmn_shutdown(struct Curl_cfilter *cf,
 
     if(!Curl_bufq_is_empty(&ctx->q.sendbuf)) {
       CURL_TRC_CF(data, cf, "shutdown, flushing sendbuf");
-      result = Curl_cf_ngtcp2_progress_egress(cf, data, &pktx);
+      result = Curl_ngtcp2_restricted(&ctx->qconn) ?
+        Curl_vquic_flush(cf, data, &ctx->q) :
+        Curl_cf_ngtcp2_progress_egress(cf, data, &pktx);
       if(!Curl_bufq_is_empty(&ctx->q.sendbuf)) {
         CURL_TRC_CF(data, cf, "sending shutdown packets blocked");
         result = CURLE_OK;
@@ -2072,8 +1319,8 @@ CURLcode Curl_cf_ngtcp2_cmn_shutdown(struct Curl_cfilter *cf,
 
     DEBUGASSERT(Curl_bufq_is_empty(&ctx->q.sendbuf));
     ctx->shutdown_started = TRUE;
-    nwritten = ngtcp2_conn_write_connection_close(
-      ctx->qconn, NULL, /* path */
+    nwritten = Curl_ngtcp2_conn_write_connection_close(
+      &ctx->qconn, NULL, /* path */
       NULL, /* pkt_info */
       (uint8_t *)buffer, sizeof(buffer),
       &ctx->last_error, pktx.ts);
@@ -2150,9 +1397,9 @@ void Curl_cf_ngtcp2_cmn_err_set(struct Curl_cfilter *cf,
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
   if(!ctx->last_error.error_code) {
     if(NGTCP2_ERR_CRYPTO == code) {
-      ngtcp2_ccerr_set_tls_alert(&ctx->last_error,
-                                 ngtcp2_conn_get_tls_alert(ctx->qconn),
-                                 NULL, 0);
+      ngtcp2_ccerr_set_tls_alert(
+        &ctx->last_error, Curl_ngtcp2_conn_get_tls_alert(&ctx->qconn),
+        NULL, 0);
     }
     else {
       ngtcp2_ccerr_set_liberr(&ctx->last_error, code, NULL, 0);
@@ -2189,7 +1436,6 @@ void Curl_cf_ngtcp2_io_ctx_update_time(struct Curl_easy *data,
                ((ngtcp2_tstamp)io_ctx->now.tv_usec * NGTCP2_MICROSECONDS);
 }
 
-#if NGTCP2_VERSION_NUM < 0x011100
 struct cf_ngtcp2_sfind_ctx {
   int64_t stream_id;
   struct h3_stream_ctx *stream;
@@ -2218,13 +1464,6 @@ static struct h3_stream_ctx *cf_ngtcp2_get_stream(struct cf_ngtcp2_ctx *ctx,
   Curl_u32_ptrset_visit(&ctx->streams, cf_ngtcp2_sfind, &fctx);
   return fctx.stream;
 }
-#else
-static struct h3_stream_ctx *cf_ngtcp2_get_stream(struct cf_ngtcp2_ctx *ctx,
-                                                  int64_t stream_id)
-{
-  return ngtcp2_conn_get_stream_user_data(ctx->qconn, stream_id);
-}
-#endif
 
 /**
  * Read a network packet to send from ngtcp2 into `buf`.
@@ -2243,11 +1482,10 @@ static CURLcode read_pkt_to_send(void *userp,
   int64_t stream_id;
   int fin;
   ssize_t n;
+  bool can_write_stream_data;
 
-  *pnread = 0;
-  veccnt = 0;
-  stream_id = -1;
-  fin = 0;
+  can_write_stream_data = ctx->h3conn &&
+    Curl_ngtcp2_conn_get_max_data_left(&ctx->qconn);
 
   /* ngtcp2 may want to put several frames from different streams into
    * this packet. `NGTCP2_WRITE_STREAM_FLAG_MORE` tells it to do so.
@@ -2256,9 +1494,16 @@ static CURLcode read_pkt_to_send(void *userp,
    * When ngtcp2 is happy (because it has no other frame that would fit
    * or it has nothing more to send), it returns the total length
    * of the assembled packet. This may be 0 if there was nothing to send. */
+  *pnread = 0;
   for(;;) {
+    veccnt = 0;
+    stream_id = -1;
+    fin = 0;
 
-    if(ctx->h3conn && ngtcp2_conn_get_max_data_left(ctx->qconn)) {
+    /* Once MORE starts coalescing a packet, no other ngtcp2 API may be
+     * called until a write completes it. Cache the flow-control state before
+     * entering the loop; ngtcp2 will reject individual streams as needed. */
+    if(can_write_stream_data) {
       veccnt = nghttp3_conn_writev_stream(ctx->h3conn, &stream_id, &fin, vec,
                                           CURL_ARRAYSIZE(vec));
       if(veccnt < 0) {
@@ -2271,10 +1516,9 @@ static CURLcode read_pkt_to_send(void *userp,
 
     flags = NGTCP2_WRITE_STREAM_FLAG_MORE |
             (fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0);
-    n = ngtcp2_conn_writev_stream(ctx->qconn, &x->ps.path,
-                                  NULL, buf, buflen,
-                                  &ndatalen, flags, stream_id,
-                                  (const ngtcp2_vec *)vec, veccnt, x->ts);
+    n = Curl_ngtcp2_conn_writev_stream(
+      &ctx->qconn, &x->ps.path, NULL, buf, buflen, &ndatalen, flags,
+      stream_id, (const ngtcp2_vec *)vec, veccnt, x->ts);
     if(n == 0) {
       /* nothing to send */
       return CURLE_AGAIN;
@@ -2293,6 +1537,7 @@ static CURLcode read_pkt_to_send(void *userp,
         n = 0;
         break;
       }
+      case NGTCP2_ERR_STREAM_NOT_FOUND:
       case NGTCP2_ERR_STREAM_SHUT_WR:
         DEBUGASSERT(ndatalen == -1);
         nghttp3_conn_shutdown_stream_write(ctx->h3conn, stream_id);
@@ -2305,7 +1550,6 @@ static CURLcode read_pkt_to_send(void *userp,
         n = 0;
         break;
       default:
-        DEBUGASSERT(ndatalen == -1);
         failf(x->data, "ngtcp2_conn_writev_stream returned error: %s",
               ngtcp2_strerror((int)n));
         Curl_cf_ngtcp2_cmn_err_set(x->cf, x->data, (int)n);
@@ -2373,10 +1617,10 @@ CURLcode Curl_cf_ngtcp2_progress_egress(struct Curl_cfilter *cf,
    * be followed by other packets of lesser size. Because those would
    * also fail then. If we detect a PMTUD while buffering, we flush.
    */
-  max_payload_size = ngtcp2_conn_get_max_tx_udp_payload_size(ctx->qconn);
+  max_payload_size = Curl_ngtcp2_conn_get_max_tx_udp_payload_size(&ctx->qconn);
   path_max_payload_size =
-    ngtcp2_conn_get_path_max_tx_udp_payload_size(ctx->qconn);
-  send_quantum = ngtcp2_conn_get_send_quantum(ctx->qconn);
+    Curl_ngtcp2_conn_get_path_max_tx_udp_payload_size(&ctx->qconn);
+  send_quantum = Curl_ngtcp2_conn_get_send_quantum(&ctx->qconn);
   CURL_TRC_CF(data, cf, "egress, collect and send packets, quantum=%zu",
               send_quantum);
   for(;;) {
@@ -2436,7 +1680,7 @@ CURLcode Curl_cf_ngtcp2_progress_egress(struct Curl_cfilter *cf,
       return result;
     }
     Curl_cf_ngtcp2_io_ctx_update_time(data, pktx, cf);
-    ngtcp2_conn_update_pkt_tx_time(ctx->qconn, pktx->ts);
+    Curl_ngtcp2_conn_update_pkt_tx_time(&ctx->qconn, pktx->ts);
   }
   return CURLE_OK;
 }
@@ -2477,8 +1721,8 @@ static CURLcode cf_ngtcp2_recv_pkts(const unsigned char *buf, size_t buflen,
   for(offset = 0; offset < buflen; offset += gso_size) {
     rctx->pkt_count++;
     pktlen = ((offset + gso_size) <= buflen) ? gso_size : (buflen - offset);
-    rv = ngtcp2_conn_read_pkt(ctx->qconn, &path, &pi,
-                              buf + offset, pktlen, pktx->ts);
+    rv = Curl_ngtcp2_conn_read_pkt(&ctx->qconn, &path, &pi,
+                                   buf + offset, pktlen, pktx->ts);
     if(rv) {
       CURL_TRC_CF(pktx->data, pktx->cf, "ingress, read_pkt -> %s (%d)",
                   ngtcp2_strerror(rv), rv);
@@ -2531,10 +1775,10 @@ CURLcode Curl_cf_ngtcp2_progress_ingress(struct Curl_cfilter *cf,
     socklen_t remote_addrlen;
 
     CURL_TRC_CF(data, cf, "progress_ingress(sub-filters)");
-    if(ctx->qconn) {
+    if(Curl_ngtcp2_conn(&ctx->qconn)) {
       size_t max_path_payload;
       max_path_payload =
-        ngtcp2_conn_get_path_max_tx_udp_payload_size(ctx->qconn);
+        Curl_ngtcp2_conn_get_path_max_tx_udp_payload_size(&ctx->qconn);
       if(max_path_payload > max_udp_payload)
         max_udp_payload = max_path_payload;
     }
@@ -2607,11 +1851,11 @@ CURLcode Curl_cf_ngtcp2_cmn_set_expiry(struct Curl_cfilter *cf,
     Curl_cf_ngtcp2_io_ctx_update_time(data, pktx, cf);
   }
 
-  expiry = ngtcp2_conn_get_expiry(ctx->qconn);
+  expiry = Curl_ngtcp2_conn_get_expiry(&ctx->qconn);
   if(expiry != UINT64_MAX) {
     if(expiry <= pktx->ts) {
       CURLcode result;
-      int rv = ngtcp2_conn_handle_expiry(ctx->qconn, pktx->ts);
+      int rv = Curl_ngtcp2_conn_handle_expiry(&ctx->qconn, pktx->ts);
       if(rv) {
         failf(data, "ngtcp2_conn_handle_expiry returned error: %s",
               ngtcp2_strerror(rv));
@@ -2628,7 +1872,7 @@ CURLcode Curl_cf_ngtcp2_cmn_set_expiry(struct Curl_cfilter *cf,
         return result;
       }
       /* ask again, things might have changed */
-      expiry = ngtcp2_conn_get_expiry(ctx->qconn);
+      expiry = Curl_ngtcp2_conn_get_expiry(&ctx->qconn);
     }
 
     if(expiry > pktx->ts) {
@@ -2636,67 +1880,47 @@ CURLcode Curl_cf_ngtcp2_cmn_set_expiry(struct Curl_cfilter *cf,
       if(timeout % NGTCP2_MILLISECONDS) {
         timeout += NGTCP2_MILLISECONDS;
       }
-      Curl_expire_set(data, EXPIRE_QUIC,
-                      (timediff_t)(timeout / NGTCP2_MILLISECONDS),
-                      &pktx->now);
+      Curl_expire_latest(data, EXPIRE_QUIC,
+                         (timediff_t)(timeout / NGTCP2_MILLISECONDS),
+                         &pktx->now);
     }
   }
   return CURLE_OK;
-}
-
-static ngtcp2_duration
-cf_ngtcp2_effective_idle_timeout(struct cf_ngtcp2_ctx *ctx)
-{
-  const ngtcp2_transport_params *lp;
-  const ngtcp2_transport_params *rp;
-  ngtcp2_duration timeout = 0;
-
-  if(!ctx->qconn)
-    return 0;
-
-  lp = ngtcp2_conn_get_local_transport_params(ctx->qconn);
-  rp = ngtcp2_conn_get_remote_transport_params(ctx->qconn);
-  if(lp)
-    timeout = lp->max_idle_timeout;
-  if(rp && rp->max_idle_timeout &&
-     (!timeout || rp->max_idle_timeout < timeout))
-    timeout = rp->max_idle_timeout;
-  return timeout;
 }
 
 static void cf_ngtcp2_setup_keep_alive(struct Curl_cfilter *cf,
                                        struct Curl_easy *data)
 {
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
-  ngtcp2_duration idle_timeout;
-
-  /* If either endpoint announces a positive `max_idle_timeout`, the
-   * connection closes when it remains idle for the effective timeout.
+  const ngtcp2_transport_params *rp;
+  /* Peer should have sent us its transport parameters. If it
+   * announces a positive `max_idle_timeout` it closes the
+   * connection when it does not hear from us for that time.
    *
    * Some servers use this as a keep-alive timer at a rather low
    * value. We are doing HTTP/3 here and waiting for the response
    * to a request may take a considerable amount of time. We need
    * to prevent the peer's QUIC stack from closing in this case.
    */
-  if(!ctx->qconn)
+  if(!Curl_ngtcp2_conn(&ctx->qconn))
     return;
 
-  idle_timeout = cf_ngtcp2_effective_idle_timeout(ctx);
-  if(!idle_timeout) {
-    ngtcp2_conn_set_keep_alive_timeout(ctx->qconn, UINT64_MAX);
-    CURL_TRC_CF(data, cf, "no idle timeout, unset keep-alive");
+  rp = Curl_ngtcp2_conn_get_remote_transport_params(&ctx->qconn);
+  if(!rp || !rp->max_idle_timeout) {
+    Curl_ngtcp2_conn_set_keep_alive_timeout(&ctx->qconn, UINT64_MAX);
+    CURL_TRC_CF(data, cf, "no peer idle timeout, unset keep-alive");
   }
   else if(!Curl_u32_ptrset_count(&ctx->streams)) {
-    ngtcp2_conn_set_keep_alive_timeout(ctx->qconn, UINT64_MAX);
+    Curl_ngtcp2_conn_set_keep_alive_timeout(&ctx->qconn, UINT64_MAX);
     CURL_TRC_CF(data, cf, "no active streams, unset keep-alive");
   }
   else {
     ngtcp2_duration keep_ns;
-    keep_ns = (idle_timeout > 1) ? (idle_timeout / 2) : 1;
-    ngtcp2_conn_set_keep_alive_timeout(ctx->qconn, keep_ns);
-    CURL_TRC_CF(data, cf, "effective idle timeout is %" PRIu64 "ms, "
+    keep_ns = (rp->max_idle_timeout > 1) ? (rp->max_idle_timeout / 2) : 1;
+    Curl_ngtcp2_conn_set_keep_alive_timeout(&ctx->qconn, keep_ns);
+    CURL_TRC_CF(data, cf, "peer idle timeout is %" PRIu64 "ms, "
                 "set keep-alive to %" PRIu64 " ms.",
-                (idle_timeout / NGTCP2_MILLISECONDS),
+                (rp->max_idle_timeout / NGTCP2_MILLISECONDS),
                 (keep_ns / NGTCP2_MILLISECONDS));
   }
 }
@@ -2753,15 +1977,16 @@ void Curl_cf_ngtcp2_h3_stream_close(struct Curl_cfilter *cf,
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
   DEBUGASSERT(data);
   DEBUGASSERT(stream);
-  if(!stream->closed && ctx->qconn && ctx->h3conn) {
+  if(!stream->closed && Curl_ngtcp2_conn(&ctx->qconn) && ctx->h3conn) {
     CURLcode result;
 
     nghttp3_conn_set_stream_user_data(ctx->h3conn, stream->id, NULL);
-    ngtcp2_conn_set_stream_user_data(ctx->qconn, stream->id, NULL);
+    Curl_ngtcp2_conn_set_stream_user_data(&ctx->qconn, stream->id, NULL);
     stream->closed = TRUE;
-    (void)ngtcp2_conn_shutdown_stream(ctx->qconn, 0, stream->id,
-                                      NGHTTP3_H3_REQUEST_CANCELLED);
-    result = Curl_cf_ngtcp2_progress_egress(cf, data, NULL);
+    (void)Curl_ngtcp2_conn_shutdown_stream(
+      &ctx->qconn, 0, stream->id, NGHTTP3_H3_REQUEST_CANCELLED);
+    result = Curl_ngtcp2_restricted(&ctx->qconn) ? CURLE_OK :
+      Curl_cf_ngtcp2_progress_egress(cf, data, NULL);
     if(result)
       CURL_TRC_CF(data, cf, "[%" PRId64 "] cancel stream -> %d",
                   stream->id, (int)result);
@@ -2773,7 +1998,6 @@ void Curl_cf_ngtcp2_h3_stream_done(struct Curl_cfilter *cf,
 {
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
   struct h3_stream_ctx *stream = H3_STREAM_CTX(ctx, data);
-  (void)cf;
   if(stream) {
     CURL_TRC_CF(data, cf, "[%" PRId64 "] easy handle is done", stream->id);
     Curl_cf_ngtcp2_h3_stream_close(cf, data, stream);
@@ -2789,30 +2013,26 @@ bool Curl_cf_ngtcp2_cmn_conn_is_alive(struct Curl_cfilter *cf,
 {
   struct cf_ngtcp2_ctx *ctx = cf->ctx;
   bool alive = FALSE;
-  bool expiry_handled = FALSE;
-  ngtcp2_tstamp expiry;
-  ngtcp2_tstamp now_ts;
-  const struct curltime *now;
+  const ngtcp2_transport_params *rp;
   struct cf_call_data save;
 
   CF_DATA_SAVE(save, cf, data);
   *input_pending = FALSE;
-  if(!ctx->qconn || ctx->shutdown_started)
+  if(!Curl_ngtcp2_valid(&ctx->qconn) || ctx->shutdown_started)
     goto out;
 
-  /* Let ngtcp2 apply all timer rules, including the negotiated idle timeout,
-   * the 3 PTO minimum and the QUIC idle timer reset rules. */
-  now = Curl_pgrs_now(data);
-  now_ts = ((ngtcp2_tstamp)now->tv_sec * NGTCP2_SECONDS) +
-           ((ngtcp2_tstamp)now->tv_usec * NGTCP2_MICROSECONDS);
-  expiry = ngtcp2_conn_get_expiry(ctx->qconn);
-  if((expiry != UINT64_MAX) && (expiry <= now_ts)) {
-    int rv = ngtcp2_conn_handle_expiry(ctx->qconn, now_ts);
-    if(rv) {
-      Curl_cf_ngtcp2_cmn_err_set(cf, data, rv);
-      goto out;
+  /* We do not announce a max idle timeout, but when the peer does
+   * it closes the connection when it expires. */
+  rp = Curl_ngtcp2_conn_get_remote_transport_params(&ctx->qconn);
+  if(rp && rp->max_idle_timeout) {
+    timediff_t idletime_ms =
+      curlx_ptimediff_ms(Curl_pgrs_now(data), &ctx->q.last_io);
+    if(idletime_ms > 0) {
+      uint64_t max_idle_ms =
+        (uint64_t)(rp->max_idle_timeout / NGTCP2_MILLISECONDS);
+      if((uint64_t)idletime_ms > max_idle_ms)
+        goto out;
     }
-    expiry_handled = TRUE;
   }
 
   if(!cf->next || !cf->next->cft->is_alive(cf->next, data, input_pending))
@@ -2829,11 +2049,6 @@ bool Curl_cf_ngtcp2_cmn_conn_is_alive(struct Curl_cfilter *cf,
     CURL_TRC_CF(data, cf, "is_alive, progress ingress -> %d", (int)result);
     alive = result ? FALSE : TRUE;
   }
-  if(alive && expiry_handled) {
-    CURLcode result = Curl_cf_ngtcp2_progress_egress(cf, data, NULL);
-    CURL_TRC_CF(data, cf, "is_alive, progress egress -> %d", (int)result);
-    alive = result ? FALSE : TRUE;
-  }
 
 out:
   CF_DATA_RESTORE(cf, save);
@@ -2846,7 +2061,7 @@ CURLcode Curl_cf_ngtcp2_h3_init_ctrls(struct cf_ngtcp2_ctx *ctx,
   int64_t ctrl_stream_id, qpack_enc_stream_id, qpack_dec_stream_id;
   int rc;
 
-  rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &ctrl_stream_id, NULL);
+  rc = Curl_ngtcp2_conn_open_uni_stream(&ctx->qconn, &ctrl_stream_id, NULL);
   if(rc) {
     failf(data, "error creating HTTP/3 control stream: %s",
           ngtcp2_strerror(rc));
@@ -2858,13 +2073,15 @@ CURLcode Curl_cf_ngtcp2_h3_init_ctrls(struct cf_ngtcp2_ctx *ctx,
           ngtcp2_strerror(rc));
     return CURLE_QUIC_CONNECT_ERROR;
   }
-  rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_enc_stream_id, NULL);
+  rc = Curl_ngtcp2_conn_open_uni_stream(&ctx->qconn, &qpack_enc_stream_id,
+                                        NULL);
   if(rc) {
     failf(data, "error creating HTTP/3 qpack encoding stream: %s",
           ngtcp2_strerror(rc));
     return CURLE_QUIC_CONNECT_ERROR;
   }
-  rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_dec_stream_id, NULL);
+  rc = Curl_ngtcp2_conn_open_uni_stream(&ctx->qconn, &qpack_dec_stream_id,
+                                        NULL);
   if(rc) {
     failf(data, "error creating HTTP/3 qpack decoding stream: %s",
           ngtcp2_strerror(rc));
@@ -2908,6 +2125,29 @@ CURLcode Curl_cf_ngtcp2_cmn_query(struct Curl_cfilter *cf,
     CURLE_UNKNOWN_OPTION;
 }
 
+static CURLcode cf_ngtcp2_cmn_maintenance(struct Curl_cfilter *cf,
+                                          struct Curl_easy *data)
+{
+  CURLcode result = CURLE_OK;
+
+  if(cf->connected && !cf->shutdown) {
+    struct cf_call_data save;
+    struct cf_ngtcp2_io_ctx pktx;
+
+    CF_DATA_SAVE(save, cf, data);
+    Curl_cf_ngtcp2_io_ctx_init(&pktx, cf, data);
+
+    result = Curl_cf_ngtcp2_progress_ingress(cf, data, &pktx);
+    if(!result)
+      result = Curl_cf_ngtcp2_progress_egress(cf, data, &pktx);
+    if(!result)
+      result = Curl_cf_ngtcp2_cmn_set_expiry(cf, data, &pktx);
+    CURL_TRC_CF(data, cf, "maintenance() -> %d", (int)result);
+    CF_DATA_RESTORE(cf, save);
+  }
+  return result;
+}
+
 CURLcode Curl_cf_ngtcp2_cmn_cntrl(struct Curl_cfilter *cf,
                                   struct Curl_easy *data,
                                   int event, int arg1, void *arg2)
@@ -2932,6 +2172,9 @@ CURLcode Curl_cf_ngtcp2_cmn_cntrl(struct Curl_cfilter *cf,
         ctx->stats_reported = TRUE;
       }
     }
+    break;
+  case CF_CTRL_MAINTENANCE:
+    result = cf_ngtcp2_cmn_maintenance(cf, data);
     break;
   default:
     break;

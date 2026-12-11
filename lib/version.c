@@ -46,7 +46,7 @@
 #include <libpsl.h>
 #endif
 
-#ifdef HAVE_LIBZ
+#ifdef CURL_HAVE_ZLIB
 #include <zlib.h>
 #endif
 
@@ -135,11 +135,7 @@ static void idn_version(char *buf, size_t bufsz)
  * zeros in the data.
  */
 
-#define VERSION_PARTS 17 /* number of substrings we can concatenate */
-
-#ifndef CURL_IMPERSONATE_VERSION
-#define CURL_IMPERSONATE_VERSION "local"
-#endif
+#define VERSION_PARTS 16 /* number of substrings we can concatenate */
 
 char *curl_version(void)
 {
@@ -150,7 +146,7 @@ char *curl_version(void)
 #ifdef USE_SSL
   char ssl_version[200];
 #endif
-#ifdef HAVE_LIBZ
+#ifdef CURL_HAVE_ZLIB
   char z_version[30];
 #endif
 #ifdef HAVE_BROTLI
@@ -204,7 +200,7 @@ char *curl_version(void)
   Curl_ssl_version(ssl_version, sizeof(ssl_version));
   src[i++] = ssl_version;
 #endif
-#ifdef HAVE_LIBZ
+#ifdef CURL_HAVE_ZLIB
   curl_msnprintf(z_version, sizeof(z_version), "zlib/%s", zlibVersion());
   src[i++] = z_version;
 #endif
@@ -262,7 +258,6 @@ char *curl_version(void)
   Curl_ldap_version(ldap_buf, sizeof(ldap_buf));
   src[i++] = ldap_buf;
 #endif
-  src[i++] = "curl-impersonate/" CURL_IMPERSONATE_VERSION;
 
   DEBUGASSERT(i <= VERSION_PARTS);
 
@@ -487,15 +482,13 @@ static const struct feat features_table[] = {
 #if (SIZEOF_CURL_OFF_T > 4) && ((SIZEOF_OFF_T > 4) || defined(_WIN32))
   FEATURE("Largefile",   NULL,                CURL_VERSION_LARGEFILE),
 #endif
-#ifdef HAVE_LIBZ
+#ifdef CURL_HAVE_ZLIB
   FEATURE("libz",        NULL,                CURL_VERSION_LIBZ),
 #endif
 #ifdef CURL_WITH_MULTI_SSL
   FEATURE("MultiSSL",    NULL,                CURL_VERSION_MULTI_SSL),
 #endif
-#ifdef USE_NTLM
-  FEATURE("NTLM",        NULL,                CURL_VERSION_NTLM),
-#endif
+  /* NTLM is not supported anymore */
 #ifdef USE_PROXY_HTTP3
   FEATURE("proxy-HTTP3", NULL,                0),
 #endif
@@ -606,7 +599,7 @@ curl_version_info_data *curl_version_info(CURLversion stamp)
   version_info.ssl_version = ssl_buffer;
 #endif
 
-#ifdef HAVE_LIBZ
+#ifdef CURL_HAVE_ZLIB
   version_info.libz_version = zlibVersion();
   /* libz left NULL if non-existing */
 #endif

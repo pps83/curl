@@ -53,61 +53,6 @@ static size_t mime_subparts_read(char *buffer, size_t size, size_t nitems,
                                  void *instream, bool *hasread);
 static curl_off_t mime_size(curl_mimepart *part);
 
-static CURLcode mime_set_boundary(struct Curl_easy *easy, curl_mime *mime)
-{
-  const char *form_boundary = NULL;
-
-  if(easy)
-    form_boundary = CURL_EASY_STR(easy, STRING_FORM_BOUNDARY);
-
-  if(form_boundary && curl_strequal(form_boundary, "webkit")) {
-    memcpy(mime->boundary, MIME_WEBKIT_BOUNDARY_PREFIX,
-           sizeof(MIME_WEBKIT_BOUNDARY_PREFIX) - 1);
-    return Curl_rand_alnum(easy,
-                           (unsigned char *)
-                           &mime->boundary[sizeof(MIME_WEBKIT_BOUNDARY_PREFIX)
-                                           - 1],
-                           MIME_WEBKIT_BOUNDARY_CHARS + 1);
-  }
-  if(form_boundary && curl_strequal(form_boundary, "firefox")) {
-    memcpy(mime->boundary, MIME_FIREFOX_BOUNDARY_PREFIX,
-           sizeof(MIME_FIREFOX_BOUNDARY_PREFIX) - 1);
-    return Curl_rand_hex(easy,
-                         (unsigned char *)
-                         &mime->boundary[sizeof(MIME_FIREFOX_BOUNDARY_PREFIX)
-                                         - 1],
-                         MIME_FIREFOX_BOUNDARY_CHARS + 1);
-  }
-
-  memset(mime->boundary, '-', MIME_BOUNDARY_DASHES);
-  return Curl_rand_alnum(easy,
-                         (unsigned char *)
-                         &mime->boundary[MIME_BOUNDARY_DASHES],
-                         MIME_RAND_BOUNDARY_CHARS + 1);
-}
-
-CURLcode Curl_mime_set_form_boundary(struct Curl_easy *easy, curl_mime *mime)
-{
-  CURLcode result;
-  curl_mimepart *part;
-
-  if(!mime)
-    return CURLE_OK;
-
-  result = mime_set_boundary(easy, mime);
-  if(result)
-    return result;
-
-  for(part = mime->firstpart; part; part = part->nextpart) {
-    if(part->kind == MIMEKIND_MULTIPART) {
-      result = Curl_mime_set_form_boundary(easy, (curl_mime *) part->arg);
-      if(result)
-        return result;
-    }
-  }
-
-  return CURLE_OK;
-}
 /* Quoted-printable character class table.
  *
  * We cannot rely on ctype functions since quoted-printable input data
@@ -245,6 +190,7 @@ static void mimesetstate(struct mime_state *state,
   state->state = tok;
   state->ptr = ptr;
   state->offset = 0;
+  state->idx = 0;
 }
 
 /* Escape header string into allocated memory. */
@@ -296,25 +242,28 @@ static char *escape_string(struct Curl_easy *data,
 }
 
 /* Check if header matches. */
-static char *match_header(struct curl_slist *hdr, const char *lbl, size_t len)
+static const char *match_header(const char *hdr, const char *lbl, size_t len)
 {
-  char *value = NULL;
+  const char *value = NULL;
 
-  if(curl_strnequal(hdr->data, lbl, len) && hdr->data[len] == ':')
-    for(value = hdr->data + len + 1; *value == ' '; value++)
+  if(hdr && curl_strnequal(hdr, lbl, len) && hdr[len] == ':')
+    for(value = hdr + len + 1; *value == ' '; value++)
       ;
   return value;
 }
 
 /* Get a header from an slist. */
-static char *search_header(struct curl_slist *hdrlist,
-                           const char *hdr, size_t len)
+static const char *search_header(struct Curl_frzn_strs *hdrlist,
+                                 const char *hdr, size_t len)
 {
-  char *value = NULL;
+  const char *value = NULL;
+  size_t i;
 
-  for(; !value && hdrlist; hdrlist = hdrlist->next)
-    value = match_header(hdrlist, hdr, len);
-
+  for(i = 0; !value && (i < Curl_frzn_strs_count(hdrlist)); ++i) {
+    const char *hd = Curl_frzn_strs_get_str(hdrlist, i);
+    if(hd)
+      value = match_header(hd, hdr, len);
+  }
   return value;
 }
 
@@ -685,6 +634,7 @@ static size_t mime_file_read(char *buffer, size_t size, size_t nitems,
                              void *instream)
 {
   curl_mimepart *part = (curl_mimepart *)instream;
+  size_t nread;
 
   if(!nitems)
     return STOP_FILLING;
@@ -692,7 +642,9 @@ static size_t mime_file_read(char *buffer, size_t size, size_t nitems,
   if(mime_open_file(part))
     return READ_ERROR;
 
-  return fread(buffer, size, nitems, part->fp);
+  clearerr(part->fp);
+  nread = fread(buffer, size, nitems, part->fp);
+  return ferror(part->fp) ? READ_ERROR : nread;
 }
 
 static int mime_file_seek(void *instream, curl_off_t offset, int whence)
@@ -775,6 +727,9 @@ static size_t read_part_content(curl_mimepart *part, char *buffer,
     /* sz is already zero. */
   }
   else {
+    if(part->datasize != (curl_off_t)-1)
+      bufsize = curlx_sotouz_range(part->datasize - part->state.offset,
+                                  0, bufsize);
     switch(part->kind) {
     case MIMEKIND_MULTIPART:
       /*
@@ -799,6 +754,10 @@ static size_t read_part_content(curl_mimepart *part, char *buffer,
       break;
     }
   }
+
+  if(!sz && part->datasize != (curl_off_t)-1 &&
+     part->state.offset < part->datasize)
+    sz = READ_ERROR;
 
   switch(sz) {
   case STOP_FILLING:
@@ -887,7 +846,6 @@ static size_t readback_part(curl_mimepart *part,
   /* Readback from part. */
   while(bufsize) {
     size_t sz = 0;
-    struct curl_slist *hdr = (struct curl_slist *)part->state.ptr;
     switch(part->state.state) {
     case MIMESTATE_BEGIN:
       mimesetstate(&part->state,
@@ -895,19 +853,29 @@ static size_t readback_part(curl_mimepart *part,
                    MIMESTATE_BODY : MIMESTATE_CURLHEADERS,
                    part->curlheaders);
       break;
-    case MIMESTATE_USERHEADERS:
-      if(!hdr) {
+    case MIMESTATE_USERHEADERS: {
+      const struct Curl_str *hd = Curl_frzn_strs_get(part->userheaders,
+                                                     part->state.idx);
+      if(!hd) {
         mimesetstate(&part->state, MIMESTATE_EOH, NULL);
         break;
       }
-      if(match_header(hdr, "Content-Type", 12)) {
-        mimesetstate(&part->state, MIMESTATE_USERHEADERS, hdr->next);
+      if(match_header(hd->str, STRCONST("Content-Type"))) {
+        part->state.idx++;
         break;
       }
-      FALLTHROUGH();
-    case MIMESTATE_CURLHEADERS:
+      sz = readback_bytes(&part->state, buffer, bufsize,
+                          hd->str, hd->len, STRCONST("\r\n"));
+      if(!sz) {
+        part->state.idx++;
+        part->state.offset = 0;
+      }
+      break;
+    }
+    case MIMESTATE_CURLHEADERS: {
+      struct curl_slist *hdr = (struct curl_slist *)part->state.ptr;
       if(!hdr)
-        mimesetstate(&part->state, MIMESTATE_USERHEADERS, part->userheaders);
+        mimesetstate(&part->state, MIMESTATE_USERHEADERS, NULL);
       else {
         sz = readback_bytes(&part->state, buffer, bufsize,
                             hdr->data, strlen(hdr->data), STRCONST("\r\n"));
@@ -915,6 +883,7 @@ static size_t readback_part(curl_mimepart *part,
           mimesetstate(&part->state, part->state.state, hdr->next);
       }
       break;
+    }
     case MIMESTATE_EOH:
       sz = readback_bytes(&part->state, buffer, bufsize, STRCONST("\r\n"),
                           STRCONST(""));
@@ -966,7 +935,6 @@ static size_t mime_subparts_read(char *buffer, size_t size, size_t nitems,
                                  void *instream, bool *hasread)
 {
   curl_mime *mime = (curl_mime *)instream;
-  size_t boundarylen = strlen(mime->boundary);
   size_t cursize = 0;
   (void)size;  /* Always 1 */
 
@@ -991,10 +959,10 @@ static size_t mime_subparts_read(char *buffer, size_t size, size_t nitems,
     case MIMESTATE_BOUNDARY2:
       if(part)
         sz = readback_bytes(&mime->state, buffer, nitems, mime->boundary,
-                            boundarylen, STRCONST("\r\n"));
+                            MIME_BOUNDARY_LEN, STRCONST("\r\n"));
       else
         sz = readback_bytes(&mime->state, buffer, nitems, mime->boundary,
-                            boundarylen, STRCONST("--\r\n"));
+                            MIME_BOUNDARY_LEN, STRCONST("--\r\n"));
       if(!sz) {
         mimesetstate(&mime->state, MIMESTATE_CONTENT, part);
       }
@@ -1137,8 +1105,7 @@ void Curl_mime_cleanpart(curl_mimepart *part)
   if(part) {
     cleanup_part_content(part);
     curl_slist_free_all(part->curlheaders);
-    if(part->flags & MIME_USERHEADERS_OWNER)
-      curl_slist_free_all(part->userheaders);
+    Curl_frzn_strs_safefree(&part->userheaders);
     curlx_safefree(part->mimetype);
     curlx_safefree(part->name);
     curlx_safefree(part->filename);
@@ -1251,19 +1218,8 @@ static CURLcode mime_duppart(struct Curl_easy *data,
   }
 
   /* Duplicate headers. */
-  if(!result && src->userheaders) {
-    struct curl_slist *hdrs = Curl_slist_duplicate(src->userheaders);
-
-    if(!hdrs)
-      result = CURLE_OUT_OF_MEMORY;
-    else {
-      /* No one but this procedure knows about the new header list,
-         so always take ownership. */
-      result = curl_mime_headers(dst, hdrs, TRUE);
-      if(result)
-        curl_slist_free_all(hdrs);
-    }
-  }
+  if(!result && src->userheaders)
+    result = Curl_mime_frzn_headers(dst, src->userheaders);
 
   if(!result) {
     /* Duplicate other fields. */
@@ -1301,7 +1257,6 @@ CURLcode Curl_mime_duppart(struct Curl_easy *data,
 /* Create a mime handle. */
 curl_mime *curl_mime_init(void *easy)
 {
-  struct Curl_easy *data = (struct Curl_easy *)easy;
   curl_mime *mime = curlx_malloc(sizeof(*mime));
 
   if(mime) {
@@ -1309,7 +1264,10 @@ curl_mime *curl_mime_init(void *easy)
     mime->firstpart = NULL;
     mime->lastpart = NULL;
 
-    if(Curl_mime_set_form_boundary(data, mime)) {
+    memset(mime->boundary, '-', MIME_BOUNDARY_DASHES);
+    if(Curl_rand_alnum(easy,
+                       (unsigned char *)&mime->boundary[MIME_BOUNDARY_DASHES],
+                       MIME_RAND_BOUNDARY_CHARS + 1)) {
       /* failed to get random separator, bail out */
       curlx_free(mime);
       return NULL;
@@ -1518,14 +1476,29 @@ CURLcode curl_mime_headers(curl_mimepart *part,
   if(!part)
     return CURLE_BAD_FUNCTION_ARGUMENT;
 
-  if(part->flags & MIME_USERHEADERS_OWNER) {
-    if(part->userheaders != headers)  /* Allow setting twice the same list. */
-      curl_slist_free_all(part->userheaders);
-    part->flags &= ~(unsigned int)MIME_USERHEADERS_OWNER;
+  Curl_frzn_strs_safefree(&part->userheaders);
+  if(headers) {
+    part->userheaders = Curl_frzn_strs_from_slist(headers);
+    if(!part->userheaders)
+      return CURLE_OUT_OF_MEMORY;
+    if(take_ownership)
+      curl_slist_free_all(headers);
   }
-  part->userheaders = headers;
-  if(headers && take_ownership)
-    part->flags |= MIME_USERHEADERS_OWNER;
+  return CURLE_OK;
+}
+
+CURLcode Curl_mime_frzn_headers(curl_mimepart *part,
+                                struct Curl_frzn_strs *headers)
+{
+  if(!part)
+    return CURLE_BAD_FUNCTION_ARGUMENT;
+
+  Curl_frzn_strs_safefree(&part->userheaders);
+  if(headers) {
+    part->userheaders = Curl_frzn_strs_dup(headers);
+    if(!part->userheaders)
+      return CURLE_OUT_OF_MEMORY;
+  }
   return CURLE_OK;
 }
 
@@ -1565,9 +1538,9 @@ CURLcode Curl_mime_set_subparts(curl_mimepart *part,
   if(part->kind == MIMEKIND_MULTIPART && part->arg == subparts)
     return CURLE_OK;
 
-  cleanup_part_content(part);
-
-  if(subparts) {
+  if(!subparts)
+    cleanup_part_content(part);
+  else {
     /* Should not have been attached already. */
     if(subparts->parent)
       return CURLE_BAD_FUNCTION_ARGUMENT;
@@ -1591,6 +1564,8 @@ CURLcode Curl_mime_set_subparts(curl_mimepart *part,
        CURL_SEEKFUNC_OK)
       return CURLE_SEND_FAIL_REWIND;
 
+    cleanup_part_content(part);
+
     subparts->parent = part;
     /* Subparts are processed internally: no read callback. */
     part->seekfunc = mime_subparts_seek;
@@ -1609,8 +1584,11 @@ CURLcode curl_mime_subparts(curl_mimepart *part, curl_mime *subparts)
   return Curl_mime_set_subparts(part, subparts, TRUE);
 }
 
-/* Readback from top mime. */
-/* Argument is the dummy top part. */
+/* Readback from top mime.
+ * Argument is the dummy top part.
+ *
+ * @unittest 3227
+ */
 size_t Curl_mime_read(char *buffer, size_t size, size_t nitems, void *instream)
 {
   curl_mimepart *part = (curl_mimepart *)instream;
@@ -1649,8 +1627,23 @@ static size_t slist_size(struct curl_slist *s,
   size_t size = 0;
 
   for(; s; s = s->next)
-    if(!skip || !match_header(s, skip, skiplen))
+    if(!skip || !match_header(s->data, skip, skiplen))
       size += strlen(s->data) + overhead;
+  return size;
+}
+
+static size_t frzn_strs_size(struct Curl_frzn_strs *hds,
+                             size_t overhead,
+                             const char *skip, size_t skiplen)
+{
+  size_t size = 0;
+  size_t i;
+
+  for(i = 0; i < Curl_frzn_strs_count(hds); ++i) {
+    const struct Curl_str *hd = Curl_frzn_strs_get(hds, i);
+    if(hd && (!skip || !match_header(hd->str, skip, skiplen)))
+      size += hd->len + overhead;
+  }
   return size;
 }
 
@@ -1664,7 +1657,7 @@ static curl_off_t multipart_size(curl_mime *mime)
   if(!mime)
     return 0;           /* Not present -> empty. */
 
-  boundarysize = 4 + (curl_off_t) strlen(mime->boundary) + 2;
+  boundarysize = 4 + MIME_BOUNDARY_LEN + 2;
   size = boundarysize;  /* Final boundary - CRLF after headers. */
 
   for(part = mime->firstpart; part; part = part->nextpart) {
@@ -1696,7 +1689,7 @@ static curl_off_t mime_size(curl_mimepart *part)
   if(size >= 0 && !(part->flags & MIME_BODY_ONLY)) {
     /* Compute total part size. */
     size += slist_size(part->curlheaders, 2, NULL, 0);
-    size += slist_size(part->userheaders, 2, STRCONST("Content-Type"));
+    size += frzn_strs_size(part->userheaders, 2, STRCONST("Content-Type"));
     size += 2;    /* CRLF after headers. */
   }
   return size;
@@ -1855,7 +1848,7 @@ static CURLcode mime_prepare_headers(struct Curl_easy *data,
 {
   curl_mime *mime = NULL;
   const char *boundary = NULL;
-  char *customct;
+  const char *customct;
   const char *cte = NULL;
   CURLcode result = CURLE_OK;
 
@@ -1959,6 +1952,7 @@ static CURLcode mime_prepare_headers(struct Curl_easy *data,
   return result;
 }
 
+/* @unittest 3227 */
 CURLcode Curl_mime_prepare_headers(struct Curl_easy *data,
                                    curl_mimepart *part,
                                    const char *contenttype,

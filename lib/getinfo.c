@@ -29,38 +29,8 @@
 #include "vtls/vtls.h"
 #include "connect.h" /* Curl_getconnectinfo() */
 #include "bufref.h"
-#include "slist.h"
+#include "url.h" /* Curl_uc_to_curlcode() */
 #include "curlx/strparse.h"
-
-void Curl_free_redirects(struct Curl_easy *data)
-{
-  curl_slist_free_all(data->info.redirect_history);
-  data->info.redirect_history = NULL;
-  data->info.redirect_history_tail = NULL;
-}
-
-CURLcode Curl_add_redirect(struct Curl_easy *data, const char *url,
-                           long status_code)
-{
-  struct curl_slist *list;
-  char *entry = curl_maprintf("%ld\t%s", status_code, url);
-
-  if(!entry)
-    return CURLE_OUT_OF_MEMORY;
-
-  list = Curl_slist_append_nodup(NULL, entry);
-  if(!list) {
-    curlx_free(entry);
-    return CURLE_OUT_OF_MEMORY;
-  }
-
-  if(data->info.redirect_history_tail)
-    data->info.redirect_history_tail->next = list;
-  else
-    data->info.redirect_history = list;
-  data->info.redirect_history_tail = list;
-  return CURLE_OK;
-}
 
 /*
  * Initialize statistical and informational data.
@@ -94,10 +64,6 @@ void Curl_initinfo(struct Curl_easy *data)
 
   curlx_safefree(info->contenttype);
   curlx_safefree(info->wouldredirect);
-  curl_slist_free_all(info->cookiechanges);
-  info->cookiechanges = NULL;
-  info->cookiechanges_tail = NULL;
-  Curl_free_redirects(data);
   curlx_safefree(info->effective_url);
 
   memset(&info->primary, 0, sizeof(info->primary));
@@ -116,7 +82,8 @@ static CURLcode effective_url(struct Curl_easy *data,
                               const char **param_charp)
 {
   const char *s = Curl_bufref_ptr(&data->state.url);
-  *param_charp = s ? s : "";
+  /* never return the URL unfiltered */
+  *param_charp = s ? NULL : "";
   if(s) {
     char *url = NULL;
     /* Make a copy of the URL without credentials */
@@ -138,15 +105,17 @@ static CURLcode effective_url(struct Curl_easy *data,
     curl_url_cleanup(u);
 
     if(uc || !url)
-      return CURLE_OUT_OF_MEMORY;
+      return uc ? Curl_uc_to_curlcode(uc) : CURLE_OUT_OF_MEMORY;
     if(strcmp(url, s)) {
       /* they are different */
       curlx_free(data->info.effective_url);
       data->info.effective_url = url;
       *param_charp = url;
     }
-    else
+    else {
       curl_free(url);
+      *param_charp = s;
+    }
   }
   return CURLE_OK;
 }
@@ -221,7 +190,9 @@ static CURLcode getinfo_char(struct Curl_easy *data, CURLINFO info,
     break;
   case CURLINFO_RTSP_SESSION_ID:
 #ifndef CURL_DISABLE_RTSP
-    *param_charp = CURL_EASY_STR(data, STRING_RTSP_SESSION_ID);
+    *param_charp = CURL_EASY_STR(data, STRING_RTSP_SESSION_ID) ?
+      CURL_EASY_STR(data, STRING_RTSP_SESSION_ID) :
+      data->state.session_id;
 #else
     *param_charp = NULL;
 #endif
@@ -640,21 +611,11 @@ static CURLcode getinfo_slist(struct Curl_easy *data, CURLINFO info,
   case CURLINFO_COOKIELIST:
     *param_slistp = Curl_cookie_list(data);
     break;
-  case CURLINFO_COOKIECHANGES:
-    *param_slistp = Curl_slist_duplicate(data->info.cookiechanges);
-    if(data->info.cookiechanges && !*param_slistp)
-      return CURLE_OUT_OF_MEMORY;
-    break;
   case CURLINFO_CERTINFO:
     /* Return the a pointer to the certinfo struct. Not really an slist
        pointer but we can pretend it is here */
     ptr.to_certinfo = &data->info.certs;
     *param_slistp = ptr.to_slist;
-    break;
-  case CURLINFO_REDIRECT_HISTORY:
-    *param_slistp = Curl_slist_duplicate(data->info.redirect_history);
-    if(data->info.redirect_history && !*param_slistp)
-      return CURLE_OUT_OF_MEMORY;
     break;
   case CURLINFO_TLS_SESSION:
   case CURLINFO_TLS_SSL_PTR: {
@@ -667,7 +628,7 @@ static CURLcode getinfo_slist(struct Curl_easy *data, CURLINFO info,
     /* we are exposing a pointer to internal memory with unknown
      * lifetime here. */
     *tsip = tsi;
-    if(!Curl_conn_get_ssl_info(data, data->conn, FIRSTSOCKET, query, tsi)) {
+    if(!Curl_conn_get_ssl_info(data, data->conn, query, tsi)) {
       tsi->backend = Curl_ssl_backend();
       tsi->internals = NULL;
     }

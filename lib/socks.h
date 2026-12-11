@@ -25,11 +25,7 @@
  ***************************************************************************/
 #include "curl_setup.h"
 
-#ifdef CURL_DISABLE_PROXY
-
-#define Curl_cf_socks_proxy_is_udp_associate(x) FALSE
-
-#else
+#ifndef CURL_DISABLE_PROXY
 
 struct Curl_peer;
 struct Curl_creds;
@@ -61,17 +57,14 @@ CURLcode Curl_SOCKS5_gssapi_negotiate(struct Curl_cfilter *cf,
  */
 CURLcode Curl_cf_socks_proxy_insert_after(struct Curl_cfilter *cf_at,
                                           struct Curl_easy *data,
+                                          struct Curl_peer *peer,
                                           struct Curl_peer *dest,
-                                          uint8_t transport,
                                           uint8_t ip_version,
                                           uint8_t proxy_type,
                                           struct Curl_creds *creds);
 
-/* Query whether a SOCKS filter in the chain uses UDP ASSOCIATE. */
-bool Curl_cf_socks_proxy_is_udp_associate(struct Curl_cfilter *cf);
-
 extern struct Curl_cftype Curl_cft_socks_proxy;
 
-#endif /* CURL_DISABLE_PROXY */
+#endif /* !CURL_DISABLE_PROXY */
 
 #endif /* HEADER_CURL_SOCKS_H */

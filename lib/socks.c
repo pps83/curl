@@ -34,20 +34,15 @@
 
 #include "urldata.h"
 #include "bufq.h"
+#include "cf-ip-happy.h"
 #include "curl_addrinfo.h"
 #include "curl_trc.h"
 #include "select.h"
 #include "cfilters.h"
 #include "connect.h"
-#include "cf-socket.h"
-#include "sockaddr.h"
 #include "socks.h"
 #include "vdns/cf-dns.h"
 #include "curlx/inet_pton.h"
-#include "curlx/inet_ntop.h"
-#ifdef HAVE_NETINET_UDP_H
-#include <netinet/udp.h>
-#endif
 
 /* for the (SOCKS) connect state machine */
 enum socks_state_t {
@@ -100,42 +95,20 @@ static const char * const cf_socks_statename[] = {
 #define SOCKS_CHUNK_SIZE    1024
 #define SOCKS_CHUNKS        1
 
-#define SOCKS5_ATYP_IPV4    1
-#define SOCKS5_ATYP_DOMAIN  3
-#define SOCKS5_ATYP_IPV6    4
-#define SOCKS5_HEADER_LEN    4
-#define SOCKS5_PORT_LEN      2
-#define SOCKS5_IPV4_LEN      4
-#define SOCKS5_IPV6_LEN     16
-
 struct socks_ctx {
   enum socks_state_t state;
   struct bufq iobuf;
+  struct Curl_peer *peer;
   struct Curl_peer *dest;
   struct Curl_creds *creds;
-
-  /* curl-impersonate: SOCKS5 UDP ASSOCIATE state. See RFC 1928 section 7. */
-  struct Curl_cfilter *tcp_cf; /* SOCKS proxy TCP control channel */
-  struct Curl_cfilter *udp_cf; /* SOCKS proxy UDP relay data path */
-  struct Curl_sockaddr_ex udp_peer_addr; /* QUIC peer address */
   CURLproxycode presult;
-  uint32_t resolv_id;
-  unsigned char udp_relay_addr[SOCKS5_IPV6_LEN]; /* relay address */
-  unsigned char udp_dest_addr[SOCKS5_IPV6_LEN]; /* QUIC destination */
-  unsigned char udp_dest_domain[256]; /* remotely resolved destination */
-  size_t udp_dest_domain_len;
-  int udp_relay_port;
-  int udp_relay_family;
-  int udp_dest_port;
-  int udp_dest_atyp; /* SOCKS5 ATYP for UDP destination */
   uint8_t ip_version;
+  uint8_t ipv_used;
   uint8_t proxy_type;
   unsigned char version;
   BIT(resolve_local);
   BIT(socks4a);
-  BIT(udp_associate); /* use UDP ASSOCIATE instead of CONNECT */
-  BIT(udp_dest_set); /* destination cached for UDP headers */
-  BIT(udp_peer_set); /* udp_peer_addr is available */
+  BIT(socks5_addr_retried);
 };
 
 #if defined(HAVE_GSSAPI) || defined(USE_WINDOWS_SSPI)
@@ -157,7 +130,7 @@ CURLcode Curl_blockread_all(struct Curl_cfilter *cf,
   *pnread = 0;
   for(;;) {
     timediff_t timeout_ms = Curl_timeleft_ms(data);
-    curl_socket_t sock = Curl_conn_cf_get_socket(cf, data);
+    curl_socket_t sock = cf->chain->sock;
 
     if(timeout_ms < 0) {
       /* we already got the timeout */
@@ -349,7 +322,7 @@ static CURLproxycode socks4_resolving(struct socks_ctx *sx,
   size_t nwritten;
 
   *done = FALSE;
-  result = Curl_conn_dns_addr_result(cf->conn, cf->sockindex, sx->dest);
+  result = Curl_dns_cf_addr_result(cf, sx->dest);
   if(result) {
     if(result != CURLE_AGAIN) {
       failf(data, "error %d resolving SOCKS destination %s:%u",
@@ -359,11 +332,12 @@ static CURLproxycode socks4_resolving(struct socks_ctx *sx,
     return CURLPX_OK;
   }
 
-  ai = Curl_conn_dns_get_ai(data, sx->dest, cf->sockindex, AF_INET, 0);
+  ai = Curl_dns_cf_get_ai(data, cf, sx->dest, AF_INET, 0);
   if(ai) {
     struct sockaddr_in *saddr_in;
     char ipbuf[64];
 
+    sx->ipv_used = CURL_IPRESOLVE_V4;
     Curl_printable_address(ai, ipbuf, sizeof(ipbuf));
     CURL_TRC_CF(data, cf, "SOCKS4 connect to IPv4 %s (locally resolved)",
                 ipbuf);
@@ -601,7 +575,6 @@ static CURLproxycode socks5_req0_init(struct Curl_cfilter *cf,
   size_t req_len, nwritten;
   CURLcode result;
 
-  (void)cf;
   /* RFC1928 chapter 5 specifies max 255 chars for domain name in packet */
   if(!sx->resolve_local && strlen(sx->dest->hostname) > 255) {
     failf(data, "SOCKS5: the destination hostname is too long to be "
@@ -616,9 +589,9 @@ static CURLproxycode socks5_req0_init(struct Curl_cfilter *cf,
     /* disable username/password auth */
     Curl_creds_unlink(&sx->creds);
 
-  if(cf->sockindex == FIRSTSOCKET)
+  if(CF_IS_PRIMARY(cf))
     /* the reuse of this connection depends on how this negotiation ends */
-    cf->conn->bits.socks5_authenticated = FALSE;
+    CF_CONN(cf)->bits.socks5_authenticated = FALSE;
 
   req[0] = 5;   /* version */
   nauths = 0;
@@ -681,8 +654,8 @@ static CURLproxycode socks5_check_resp0(struct socks_ctx *sx,
     return CURLPX_OK;
   case 1:
     if(data->set.socks5auth & CURLAUTH_GSSAPI) {
-      if(cf->sockindex == FIRSTSOCKET)
-        cf->conn->bits.socks5_authenticated = TRUE;
+      if(CF_IS_PRIMARY(cf))
+        CF_CONN(cf)->bits.socks5_authenticated = TRUE;
       sxstate(sx, cf, data, SOCKS5_ST_GSSAPI_INIT);
       return CURLPX_OK;
     }
@@ -691,8 +664,8 @@ static CURLproxycode socks5_check_resp0(struct socks_ctx *sx,
   case 2:
     /* regular name + password authentication */
     if(data->set.socks5auth & CURLAUTH_BASIC) {
-      if(cf->sockindex == FIRSTSOCKET)
-        cf->conn->bits.socks5_authenticated = TRUE;
+      if(CF_IS_PRIMARY(cf))
+        CF_CONN(cf)->bits.socks5_authenticated = TRUE;
       sxstate(sx, cf, data, SOCKS5_ST_AUTH_INIT);
       return CURLPX_OK;
     }
@@ -785,78 +758,6 @@ static CURLproxycode socks5_check_auth_resp(struct socks_ctx *sx,
   return CURLPX_OK;
 }
 
-/* curl-impersonate: cache the address QUIC uses as its UDP peer. */
-static void socks5_udp_set_peer(struct socks_ctx *sx,
-                                int family,
-                                const unsigned char *address,
-                                int port)
-{
-  memset(&sx->udp_peer_addr, 0, sizeof(sx->udp_peer_addr));
-  if(family == AF_INET) {
-    struct sockaddr_in *sa =
-      (struct sockaddr_in *)(void *)&sx->udp_peer_addr.curl_sa_addr;
-    sa->sin_family = AF_INET;
-    memcpy(&sa->sin_addr, address, sizeof(struct in_addr));
-    sa->sin_port = htons((unsigned short)port);
-    sx->udp_peer_addr.family = AF_INET;
-    sx->udp_peer_addr.addrlen = sizeof(struct sockaddr_in);
-  }
-#ifdef USE_IPV6
-  else if(family == AF_INET6) {
-    struct sockaddr_in6 *sa6 =
-      (struct sockaddr_in6 *)(void *)&sx->udp_peer_addr.curl_sa_addr;
-    sa6->sin6_family = AF_INET6;
-    memcpy(&sa6->sin6_addr, address, sizeof(struct in6_addr));
-    sa6->sin6_port = htons((unsigned short)port);
-    sx->udp_peer_addr.family = AF_INET6;
-    sx->udp_peer_addr.addrlen = sizeof(struct sockaddr_in6);
-  }
-#endif
-  else
-    return;
-  sx->udp_peer_addr.socktype = SOCK_DGRAM;
-  sx->udp_peer_addr.protocol = IPPROTO_UDP;
-  sx->udp_peer_set = TRUE;
-}
-
-/* curl-impersonate: cache the resolved target for SOCKS5 UDP headers. */
-static void socks5_udp_set_dest(struct socks_ctx *sx,
-                                int family,
-                                const unsigned char *address)
-{
-  size_t addrlen = SOCKS5_IPV4_LEN;
-  sx->udp_dest_atyp = SOCKS5_ATYP_IPV4;
-#ifdef USE_IPV6
-  if(family == AF_INET6) {
-    addrlen = SOCKS5_IPV6_LEN;
-    sx->udp_dest_atyp = SOCKS5_ATYP_IPV6;
-  }
-#else
-  (void)family;
-#endif
-  memcpy(sx->udp_dest_addr, address, addrlen);
-  sx->udp_dest_port = sx->dest->port;
-  sx->udp_dest_set = TRUE;
-  socks5_udp_set_peer(sx, family, address, sx->udp_dest_port);
-}
-
-/* curl-impersonate: cache a target which the SOCKS5 proxy resolves. */
-static CURLproxycode socks5_udp_set_domain(struct socks_ctx *sx,
-                                           struct Curl_easy *data)
-{
-  size_t hlen = strlen(sx->dest->hostname);
-  if(!hlen || hlen > 255) {
-    failf(data, "SOCKS5 UDP destination hostname is invalid");
-    return CURLPX_LONG_HOSTNAME;
-  }
-  sx->udp_dest_atyp = SOCKS5_ATYP_DOMAIN;
-  memcpy(sx->udp_dest_domain, sx->dest->hostname, hlen);
-  sx->udp_dest_domain_len = hlen;
-  sx->udp_dest_port = sx->dest->port;
-  sx->udp_dest_set = TRUE;
-  return CURLPX_OK;
-}
-
 static CURLproxycode socks5_req1_init(struct socks_ctx *sx,
                                       struct Curl_cfilter *cf,
                                       struct Curl_easy *data)
@@ -869,8 +770,7 @@ static CURLproxycode socks5_req1_init(struct socks_ctx *sx,
   CURLcode result;
 
   req[0] = 5; /* version (SOCKS5) */
-  /* curl-impersonate: use UDP ASSOCIATE for a QUIC data path. */
-  req[1] = sx->udp_associate ? 3 : 1; /* UDP ASSOCIATE or CONNECT */
+  req[1] = 1; /* connect */
   req[2] = 0; /* must be zero */
   if(sx->resolve_local) {
     /* rest of request is added after resolving */
@@ -886,12 +786,12 @@ static CURLproxycode socks5_req1_init(struct socks_ctx *sx,
     desttype = 4;
     destination = ipbuf;
     destlen = 16;
-    if(curlx_inet_pton(AF_INET6, sx->dest->hostname, ipbuf) != 1)
+    if(!curlx_inet_pton(PTON_V6, sx->dest->hostname, ipbuf))
       return CURLPX_BAD_ADDRESS_TYPE;
   }
   else
 #endif
-  if(curlx_inet_pton(AF_INET, sx->dest->hostname, ipbuf) == 1) {
+  if(curlx_inet_pton(PTON_V4, sx->dest->hostname, ipbuf)) {
     desttype = 1;
     destination = ipbuf;
     destlen = 4;
@@ -907,38 +807,6 @@ static CURLproxycode socks5_req1_init(struct socks_ctx *sx,
     destlen = (unsigned char)hostname_len; /* 1-byte length */
   }
 
-  if(sx->udp_associate) {
-    CURLproxycode presult;
-
-    /* Preserve the real target for the per-datagram SOCKS5 UDP header. */
-    if(desttype == SOCKS5_ATYP_IPV4)
-      socks5_udp_set_dest(sx, AF_INET, destination);
-#ifdef USE_IPV6
-    else if(desttype == SOCKS5_ATYP_IPV6)
-      socks5_udp_set_dest(sx, AF_INET6, destination);
-#endif
-    else {
-      presult = socks5_udp_set_domain(sx, data);
-      if(presult)
-        return presult;
-    }
-
-    /* The UDP endpoint is not bound yet. Request an unspecified relay. */
-    memset(ipbuf, 0, sizeof(ipbuf));
-#ifdef USE_IPV6
-    if(data->set.ipver == CURL_IPRESOLVE_V6) {
-      desttype = SOCKS5_ATYP_IPV6;
-      destlen = SOCKS5_IPV6_LEN;
-    }
-    else
-#endif
-    {
-      desttype = SOCKS5_ATYP_IPV4;
-      destlen = SOCKS5_IPV4_LEN;
-    }
-    destination = ipbuf;
-  }
-
   req[3] = desttype;
   req[4] = destlen;
   hdlen = (desttype == 3) ? 5 : 4; /* no length byte for ip addresses */
@@ -948,12 +816,9 @@ static CURLproxycode socks5_req1_init(struct socks_ctx *sx,
   result = Curl_bufq_write(&sx->iobuf, destination, destlen, &nwritten);
   if(result || (nwritten != destlen))
     return CURLPX_SEND_REQUEST;
-  /* An unbound UDP endpoint requests port zero per RFC 1928. */
   /* PORT MSB+LSB */
-  req[0] = sx->udp_associate ? 0 :
-    (unsigned char)((sx->dest->port >> 8) & 0xff);
-  req[1] = sx->udp_associate ? 0 :
-    (unsigned char)(sx->dest->port & 0xff);
+  req[0] = (unsigned char)((sx->dest->port >> 8) & 0xff);
+  req[1] = (unsigned char)(sx->dest->port & 0xff);
   result = Curl_bufq_write(&sx->iobuf, req, 2, &nwritten);
   if(result || (nwritten != 2))
     return CURLPX_SEND_REQUEST;
@@ -971,14 +836,13 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
   char dest[MAX_IPADR_LEN];  /* printable address */
   const unsigned char *destination = NULL;
   unsigned char desttype = 1, destlen = 4;
-  unsigned char bind_addr[SOCKS5_IPV6_LEN] = { 0 };
   unsigned char req[2];
   CURLcode result;
   CURLproxycode presult = CURLPX_OK;
   size_t nwritten;
 
   *done = FALSE;
-  result = Curl_conn_dns_addr_result(cf->conn, cf->sockindex, sx->dest);
+  result = Curl_dns_cf_addr_result(cf, sx->dest);
   if(result) {
     if(result != CURLE_AGAIN) {
       failf(data, "error %d resolving SOCKS destination %s:%u",
@@ -989,11 +853,13 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
   }
 
 #ifdef USE_IPV6
-  if(data->set.ipver != CURL_IPRESOLVE_V4)
-    ai = Curl_conn_dns_get_ai(data, sx->dest, cf->sockindex, AF_INET6, 0);
+  if(sx->ip_version != CURL_IPRESOLVE_V4)
+    ai = Curl_dns_cf_get_ai(data, cf, sx->dest, AF_INET6, 0);
 #endif
-  if(!ai)
-    ai = Curl_conn_dns_get_ai(data, sx->dest, cf->sockindex, AF_INET, 0);
+  if(!ai && ((sx->ip_version != CURL_IPRESOLVE_V6) ||
+             (!sx->socks5_addr_retried &&
+              Curl_is_ipv4addr(sx->dest->hostname))))
+    ai = Curl_dns_cf_get_ai(data, cf, sx->dest, AF_INET, 0);
 
   if(!ai) {
     failf(data, "Failed to resolve \"%s\" for SOCKS5 connect.",
@@ -1012,6 +878,7 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
     destination = (const unsigned char *)&saddr_in->sin_addr.s_addr;
     CURL_TRC_CF(data, cf, "SOCKS5 connect to %s:%u (locally resolved)",
                 dest, sx->dest->port);
+    sx->ipv_used = CURL_IPRESOLVE_V4;
   }
 #ifdef USE_IPV6
   else if(ai->ai_family == AF_INET6) {
@@ -1022,6 +889,7 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
     destination = (const unsigned char *)&saddr_in6->sin6_addr.s6_addr;
     CURL_TRC_CF(data, cf, "SOCKS5 connect to [%s]:%u (locally resolved)",
                 dest, sx->dest->port);
+    sx->ipv_used = CURL_IPRESOLVE_V6;
   }
 #endif
 
@@ -1029,12 +897,6 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
     failf(data, "SOCKS5 connection to %s not supported", dest);
     presult = CURLPX_RESOLVE_HOST;
     goto out;
-  }
-
-  if(sx->udp_associate) {
-    /* Preserve the locally resolved target for SOCKS5 UDP headers. */
-    socks5_udp_set_dest(sx, ai->ai_family, destination);
-    destination = bind_addr;
   }
 
   req[0] = desttype;
@@ -1048,12 +910,9 @@ static CURLproxycode socks5_resolving(struct socks_ctx *sx,
     presult = CURLPX_SEND_REQUEST;
     goto out;
   }
-  /* An unbound UDP endpoint requests port zero per RFC 1928. */
   /* PORT MSB+LSB */
-  req[0] = sx->udp_associate ? 0 :
-    (unsigned char)((sx->dest->port >> 8) & 0xffU);
-  req[1] = sx->udp_associate ? 0 :
-    (unsigned char)(sx->dest->port & 0xffU);
+  req[0] = (unsigned char)((sx->dest->port >> 8) & 0xffU);
+  req[1] = (unsigned char)(sx->dest->port & 0xffU);
   result = Curl_bufq_write(&sx->iobuf, req, 2, &nwritten);
   if(result || (nwritten != 2)) {
     presult = CURLPX_SEND_REQUEST;
@@ -1068,12 +927,14 @@ out:
 static CURLproxycode socks5_recv_resp1(struct socks_ctx *sx,
                                        struct Curl_cfilter *cf,
                                        struct Curl_easy *data,
+                                       int *sx_code,
                                        bool *done)
 {
   const unsigned char *resp;
   size_t rlen, resp_len = 8; /* minimum response length */
   CURLproxycode presult;
 
+  *sx_code = 0;
   presult = socks_recv(sx, cf, data, resp_len, done);
   if(presult)
     return presult;
@@ -1101,31 +962,10 @@ static CURLproxycode socks5_recv_resp1(struct socks_ctx *sx,
      o IPv6 address: 0x04, BND.ADDR = 16-byte
    */
   if(resp[0] != 5) { /* version */
-    failf(data, "SOCKS5 reply has wrong version, version should be 5.");
+    failf(data, "SOCKS5 reply has version %d, version should be 5.", resp[0]);
     return CURLPX_BAD_VERSION;
   }
-  else if(resp[1]) { /* Anything besides 0 is an error */
-    CURLproxycode rc = CURLPX_REPLY_UNASSIGNED;
-    int code = resp[1];
-    failf(data, "cannot complete SOCKS5 connection to %s. (%d)",
-          sx->dest->hostname, code);
-    if(code < 9) {
-      /* RFC 1928 section 6 lists: */
-      static const CURLproxycode lookup[] = {
-        CURLPX_OK,
-        CURLPX_REPLY_GENERAL_SERVER_FAILURE,
-        CURLPX_REPLY_NOT_ALLOWED,
-        CURLPX_REPLY_NETWORK_UNREACHABLE,
-        CURLPX_REPLY_HOST_UNREACHABLE,
-        CURLPX_REPLY_CONNECTION_REFUSED,
-        CURLPX_REPLY_TTL_EXPIRED,
-        CURLPX_REPLY_COMMAND_NOT_SUPPORTED,
-        CURLPX_REPLY_ADDRESS_TYPE_NOT_SUPPORTED,
-      };
-      rc = lookup[code];
-    }
-    return rc;
-  }
+  *sx_code = resp[1];
 
   /* Calculate real packet size */
   switch(resp[3]) {
@@ -1154,56 +994,29 @@ static CURLproxycode socks5_recv_resp1(struct socks_ctx *sx,
     failf(data, "SOCKS5 response is incomplete.");
     return CURLPX_RECV_CONNECT;
   }
+
   /* got it all */
+  if(*sx_code) { /* Anything besides 0 is an error */
+    CURLproxycode rc = CURLPX_REPLY_UNASSIGNED;
+    CURL_TRC_CF(data, cf, "proxy replied with code=%d", *sx_code);
+    if(*sx_code < 9) {
+      /* RFC 1928 section 6 lists: */
+      static const CURLproxycode lookup[] = {
+        CURLPX_OK,
+        CURLPX_REPLY_GENERAL_SERVER_FAILURE,
+        CURLPX_REPLY_NOT_ALLOWED,
+        CURLPX_REPLY_NETWORK_UNREACHABLE,
+        CURLPX_REPLY_HOST_UNREACHABLE,
+        CURLPX_REPLY_CONNECTION_REFUSED,
+        CURLPX_REPLY_TTL_EXPIRED,
+        CURLPX_REPLY_COMMAND_NOT_SUPPORTED,
+        CURLPX_REPLY_ADDRESS_TYPE_NOT_SUPPORTED,
+      };
+      rc = lookup[*sx_code];
+    }
+    return rc;
+  }
   *done = TRUE;
-  return CURLPX_OK;
-}
-
-/* curl-impersonate: parse BND.ADDR and BND.PORT from the UDP ASSOCIATE
- * response and store the proxy's UDP relay endpoint. */
-static CURLproxycode socks5_udp_set_relay(struct socks_ctx *sx,
-                                          struct Curl_easy *data)
-{
-  const unsigned char *resp;
-  const unsigned char *address;
-  size_t rlen;
-  size_t addrlen;
-  char addrbuf[MAX_IPADR_LEN];
-
-  if(!Curl_bufq_peek(&sx->iobuf, &resp, &rlen) || rlen < 8)
-    return CURLPX_RECV_CONNECT;
-
-  address = &resp[SOCKS5_HEADER_LEN];
-  switch(resp[3]) {
-  case SOCKS5_ATYP_IPV4:
-    addrlen = SOCKS5_IPV4_LEN;
-    sx->udp_relay_family = AF_INET;
-    break;
-#ifdef USE_IPV6
-  case SOCKS5_ATYP_IPV6:
-    addrlen = SOCKS5_IPV6_LEN;
-    sx->udp_relay_family = AF_INET6;
-    break;
-#endif
-  default:
-    failf(data, "SOCKS5 UDP relay has unsupported address type");
-    return CURLPX_BAD_ADDRESS_TYPE;
-  }
-
-  if(rlen < SOCKS5_HEADER_LEN + addrlen + SOCKS5_PORT_LEN)
-    return CURLPX_RECV_CONNECT;
-  memcpy(sx->udp_relay_addr, address, addrlen);
-  sx->udp_relay_port = (int)((address[addrlen] << 8) |
-                             address[addrlen + 1]);
-  if(!sx->udp_relay_port) {
-    failf(data, "SOCKS5 UDP relay returned port 0");
-    return CURLPX_BAD_ADDRESS_TYPE;
-  }
-  if(!curlx_inet_ntop(sx->udp_relay_family, sx->udp_relay_addr,
-                      addrbuf, sizeof(addrbuf)))
-    strcpy(addrbuf, "unknown");
-  infof(data, "SOCKS5 UDP relay is %s:%d", addrbuf,
-        sx->udp_relay_port);
   return CURLPX_OK;
 }
 
@@ -1213,15 +1026,20 @@ static CURLproxycode socks5_udp_set_relay(struct socks_ctx *sx,
  */
 static CURLproxycode socks5_connect(struct Curl_cfilter *cf,
                                     struct socks_ctx *sx,
-                                    struct Curl_easy *data)
+                                    struct Curl_easy *data,
+                                    bool *pretry)
 {
   CURLproxycode presult;
   bool done;
 
+  *pretry = FALSE;
+
 process_state:
+  CURL_TRC_CF(data, cf, "socks5_connect, state=%d", (int)sx->state);
   switch(sx->state) {
   case SOCKS_ST_INIT:
     sx->version = 5;
+    Curl_bufq_reset(&sx->iobuf);
     sxstate(sx, cf, data, SOCKS5_ST_START);
     FALLTHROUGH();
 
@@ -1329,7 +1147,7 @@ process_state:
     else if(!done)
       return CURLPX_OK;
 #if defined(HAVE_GSSAPI) || defined(USE_WINDOWS_SSPI)
-    if(cf->conn->socks5_gssapi_enctype) {
+    if(CF_CONN(cf)->socks5_gssapi_enctype) {
       failf(data, "SOCKS5 GSS-API protection not yet implemented.");
       return CURLPX_GSSAPI_PROTECTION;
     }
@@ -1337,20 +1155,42 @@ process_state:
     sxstate(sx, cf, data, SOCKS5_ST_RESP1_RECV);
     FALLTHROUGH();
 
-  case SOCKS5_ST_RESP1_RECV:
-    presult = socks5_recv_resp1(sx, cf, data, &done);
-    if(presult)
+  case SOCKS5_ST_RESP1_RECV: {
+    int sx_code;
+    presult = socks5_recv_resp1(sx, cf, data, &sx_code, &done);
+#ifdef USE_IPV6
+    if((presult == CURLPX_REPLY_ADDRESS_TYPE_NOT_SUPPORTED) &&
+       sx->resolve_local && !sx->socks5_addr_retried &&
+       !Curl_is_ipaddr(sx->dest->hostname) &&
+       (sx->ip_version == CURL_IPRESOLVE_WHATEVER)) {
+      /* Socks5 proxy could not initiate a connection with the passed
+       * ip family. Is there an alternative? */
+      uint8_t alt_ipv = (sx->ipv_used == CURL_IPRESOLVE_V6) ?
+                        CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_V6;
+      if(Curl_dns_cf_get_ai(data, cf, sx->dest,
+         (alt_ipv == CURL_IPRESOLVE_V6) ? AF_INET6 : AF_INET, 0)) {
+        CURL_TRC_CF(data, cf, "proxy does not support %s, "
+                    "trying the other one",
+                    (alt_ipv == CURL_IPRESOLVE_V4) ? "ipv6" : "ipv4");
+        sx->socks5_addr_retried = TRUE;
+        sx->ip_version = alt_ipv;
+        *pretry = TRUE;
+        sxstate(sx, cf, data, SOCKS_ST_INIT);
+        return presult;
+      }
+    }
+#endif
+    if(presult) {
+      failf(data, "cannot complete SOCKS5 connection to %s. (%d)",
+            sx->dest->hostname, sx_code);
       return socks_failed(sx, cf, data, presult);
+    }
     if(!done)
       return CURLPX_OK;
-    if(sx->udp_associate) {
-      presult = socks5_udp_set_relay(sx, data);
-      if(presult)
-        return socks_failed(sx, cf, data, presult);
-    }
     CURL_TRC_CF(data, cf, "SOCKS5 request granted.");
     sxstate(sx, cf, data, SOCKS_ST_SUCCESS);
     FALLTHROUGH();
+  }
 
   case SOCKS_ST_SUCCESS:
     return CURLPX_OK;
@@ -1365,100 +1205,10 @@ process_state:
   }
 }
 
-/* curl-impersonate: create the UDP relay data path while retaining the TCP
- * control channel required for the lifetime of the association. */
-static CURLcode socks5_udp_create(struct Curl_cfilter *cf,
-                                  struct socks_ctx *sx,
-                                  struct Curl_easy *data)
-{
-  const struct Curl_sockaddr_ex *proxy_addr = NULL;
-  struct Curl_sockaddr_ex relay_addr;
-  struct Curl_peer *origin;
-  size_t addrlen;
-  size_t i;
-  bool is_zero = TRUE;
-  int dummy = 0;
-  CURLcode result;
-
-  addrlen = SOCKS5_IPV4_LEN;
-#ifdef USE_IPV6
-  if(sx->udp_relay_family == AF_INET6)
-    addrlen = SOCKS5_IPV6_LEN;
-#endif
-  for(i = 0; i < addrlen; ++i) {
-    if(sx->udp_relay_addr[i]) {
-      is_zero = FALSE;
-      break;
-    }
-  }
-  /* If the relay address is 0.0.0.0 or ::, reuse the proxy's TCP peer. */
-  if(is_zero && cf->next &&
-     !cf->next->cft->query(cf->next, data, CF_QUERY_REMOTE_ADDR,
-                           &dummy, &proxy_addr) && proxy_addr) {
-    if(proxy_addr->family == AF_INET) {
-      const struct sockaddr_in *sa =
-        (const struct sockaddr_in *)(const void *)&proxy_addr->curl_sa_addr;
-      memcpy(sx->udp_relay_addr, &sa->sin_addr, sizeof(sa->sin_addr));
-      sx->udp_relay_family = AF_INET;
-      is_zero = FALSE;
-    }
-#ifdef USE_IPV6
-    else if(proxy_addr->family == AF_INET6) {
-      const struct sockaddr_in6 *sa6 =
-        (const struct sockaddr_in6 *)(const void *)&proxy_addr->curl_sa_addr;
-      memcpy(sx->udp_relay_addr, &sa6->sin6_addr, sizeof(sa6->sin6_addr));
-      sx->udp_relay_family = AF_INET6;
-      is_zero = FALSE;
-    }
-#endif
-  }
-  if(is_zero)
-    return CURLE_COULDNT_CONNECT;
-
-  memset(&relay_addr, 0, sizeof(relay_addr));
-  if(sx->udp_relay_family == AF_INET) {
-    struct sockaddr_in *sa =
-      (struct sockaddr_in *)(void *)&relay_addr.curl_sa_addr;
-    sa->sin_family = AF_INET;
-    memcpy(&sa->sin_addr, sx->udp_relay_addr, sizeof(sa->sin_addr));
-    sa->sin_port = htons((unsigned short)sx->udp_relay_port);
-    relay_addr.family = AF_INET;
-    relay_addr.addrlen = sizeof(*sa);
-  }
-#ifdef USE_IPV6
-  else if(sx->udp_relay_family == AF_INET6) {
-    struct sockaddr_in6 *sa6 =
-      (struct sockaddr_in6 *)(void *)&relay_addr.curl_sa_addr;
-    sa6->sin6_family = AF_INET6;
-    memcpy(&sa6->sin6_addr, sx->udp_relay_addr, sizeof(sa6->sin6_addr));
-    sa6->sin6_port = htons((unsigned short)sx->udp_relay_port);
-    relay_addr.family = AF_INET6;
-    relay_addr.addrlen = sizeof(*sa6);
-  }
-#endif
-  else
-    return CURLE_COULDNT_CONNECT;
-  relay_addr.socktype = SOCK_DGRAM;
-  relay_addr.protocol = IPPROTO_UDP;
-
-  /* QUIC needs a connected UDP socket when using UDP ASSOCIATE. */
-  origin = Curl_conn_get_origin(cf->conn, cf->sockindex);
-  result = Curl_cf_udp_create(&sx->udp_cf, data, origin, sx->dest,
-                              TRNSPRT_QUIC, cf->conn, &relay_addr,
-                              NULL, TRNSPRT_QUIC);
-  if(result)
-    return result;
-  sx->udp_cf->conn = cf->conn;
-  sx->udp_cf->sockindex = cf->sockindex;
-  return CURLE_OK;
-}
-
-static void socks_proxy_ctx_free(struct socks_ctx *ctx,
-                                 struct Curl_easy *data)
+static void socks_proxy_ctx_free(struct socks_ctx *ctx)
 {
   if(ctx) {
-    if(ctx->tcp_cf)
-      Curl_conn_cf_discard_chain(&ctx->tcp_cf, data);
+    Curl_peer_unlink(&ctx->peer);
     Curl_peer_unlink(&ctx->dest);
     Curl_creds_unlink(&ctx->creds);
     Curl_bufq_free(&ctx->iobuf);
@@ -1478,12 +1228,14 @@ static CURLcode socks_proxy_cf_connect(struct Curl_cfilter *cf,
   struct socks_ctx *ctx = cf->ctx;
   CURLproxycode pxresult = CURLPX_OK;
   CURLcode result;
+  bool retry = FALSE;
 
   if(cf->connected) {
     *done = TRUE;
     return CURLE_OK;
   }
 
+do_connect:
   result = cf->next->cft->do_connect(cf->next, data, done);
   if(result || !*done)
     return result;
@@ -1491,7 +1243,19 @@ static CURLcode socks_proxy_cf_connect(struct Curl_cfilter *cf,
   switch(ctx->proxy_type) {
   case CURLPROXY_SOCKS5:
   case CURLPROXY_SOCKS5_HOSTNAME:
-    pxresult = socks5_connect(cf, ctx, data);
+    pxresult = socks5_connect(cf, ctx, data, &retry);
+    if(pxresult && retry) {
+      /* tear down the filters below and connect again to the socks proxy */
+      Curl_conn_cf_discard_chain(&cf->next, data);
+      result = Curl_cf_ip_happy_insert_after(
+        cf, data, ctx->peer, ctx->peer,
+        ctx->peer->unix_socket ? TRNSPRT_UNIX : TRNSPRT_TCP,
+        NULL, TRNSPRT_TCP);
+      if(!result) {
+        CURL_TRC_CF(data, cf, "opening new connection for retry");
+        goto do_connect;
+      }
+    }
     break;
 
   case CURLPROXY_SOCKS4:
@@ -1513,31 +1277,6 @@ static CURLcode socks_proxy_cf_connect(struct Curl_cfilter *cf,
   else if(ctx->state != SOCKS_ST_SUCCESS)
     goto out;
 
-  if(ctx->udp_associate) {
-    if(!ctx->udp_cf) {
-      result = socks5_udp_create(cf, ctx, data);
-      if(result)
-        goto out;
-      /* Keep the TCP control channel and switch the data path to the UDP
-       * relay. Closing the control channel terminates the association. */
-      ctx->tcp_cf = cf->next;
-      cf->next = ctx->udp_cf;
-      CURL_TRC_CF(data, cf, "switched from SOCKS TCP control to UDP relay");
-    }
-    result = Curl_conn_cf_connect(cf->next, data, done);
-    if(result || !*done)
-      goto out;
-#ifdef UDP_GRO
-    {
-      /* curl-impersonate: one datagram per read here; GRO would hand QUIC
-       * a coalesced train behind a single SOCKS5 header. */
-      int off = 0;
-      (void)setsockopt(Curl_conn_cf_get_socket(ctx->udp_cf, data),
-                       IPPROTO_UDP, UDP_GRO, &off, (socklen_t)sizeof(off));
-    }
-#endif
-  }
-
 #ifdef CURLVERBOSE
   if(Curl_trc_is_verbose(data)) {
     struct ip_quadruple ipquad;
@@ -1545,13 +1284,13 @@ static CURLcode socks_proxy_cf_connect(struct Curl_cfilter *cf,
     if(!Curl_conn_cf_get_ip_info(cf->next, data, &is_ipv6, &ipquad))
       infof(data, "Opened %sSOCKS connection from %s port %d to %s port %d "
             "(via %s port %u)",
-            (cf->sockindex == SECONDARYSOCKET) ? "2nd " : "",
+            !CF_IS_PRIMARY(cf) ? "2nd " : "",
             ipquad.local_ip, ipquad.local_port,
             ctx->dest->hostname, ctx->dest->port,
             ipquad.remote_ip, ipquad.remote_port);
     else
       infof(data, "Opened %sSOCKS connection",
-            (cf->sockindex == SECONDARYSOCKET) ? "2nd " : "");
+            !CF_IS_PRIMARY(cf) ? "2nd " : "");
   }
 #endif
   cf->connected = TRUE;
@@ -1560,171 +1299,6 @@ out:
   *done = (bool)cf->connected;
   if(*done || result)
     Curl_creds_unlink(&ctx->creds);
-  return result;
-}
-
-/* curl-impersonate: wrap outgoing QUIC datagrams in SOCKS5 UDP headers. */
-static CURLcode socks_proxy_cf_send(struct Curl_cfilter *cf,
-                                    struct Curl_easy *data,
-                                    const uint8_t *buf, size_t len, bool eos,
-                                    size_t *pnwritten)
-{
-  struct socks_ctx *sx = cf->ctx;
-  unsigned char *packet;
-  unsigned char atyp;
-  size_t addrlen;
-  size_t header_len;
-  size_t nwritten = 0;
-  CURLcode result;
-
-  *pnwritten = 0;
-  if(!sx || !sx->udp_associate)
-    return Curl_cf_def_send(cf, data, buf, len, eos, pnwritten);
-  if(!sx->udp_dest_set)
-    return CURLE_SEND_ERROR;
-
-  switch(sx->udp_dest_atyp) {
-#ifdef USE_IPV6
-  case SOCKS5_ATYP_IPV6:
-    atyp = SOCKS5_ATYP_IPV6;
-    addrlen = SOCKS5_IPV6_LEN;
-    break;
-#endif
-  case SOCKS5_ATYP_DOMAIN:
-    atyp = SOCKS5_ATYP_DOMAIN;
-    addrlen = 1 + sx->udp_dest_domain_len;
-    break;
-  default:
-    atyp = SOCKS5_ATYP_IPV4;
-    addrlen = SOCKS5_IPV4_LEN;
-    break;
-  }
-
-  header_len = SOCKS5_HEADER_LEN + addrlen + SOCKS5_PORT_LEN;
-  if(len > SIZE_MAX - header_len)
-    return CURLE_OUT_OF_MEMORY;
-  packet = curlx_malloc(header_len + len);
-  if(!packet)
-    return CURLE_OUT_OF_MEMORY;
-
-  packet[0] = 0; /* RSV */
-  packet[1] = 0; /* RSV */
-  packet[2] = 0; /* FRAG */
-  packet[3] = atyp;
-  if(atyp == SOCKS5_ATYP_DOMAIN) {
-    packet[4] = (unsigned char)sx->udp_dest_domain_len;
-    memcpy(&packet[5], sx->udp_dest_domain, sx->udp_dest_domain_len);
-  }
-  else
-    memcpy(&packet[4], sx->udp_dest_addr, addrlen);
-  packet[SOCKS5_HEADER_LEN + addrlen] =
-    (unsigned char)((sx->udp_dest_port >> 8) & 0xffU);
-  packet[SOCKS5_HEADER_LEN + addrlen + 1] =
-    (unsigned char)(sx->udp_dest_port & 0xffU);
-  memcpy(&packet[header_len], buf, len);
-
-  result = cf->next->cft->do_send(cf->next, data, packet,
-                                  header_len + len, eos, &nwritten);
-  curlx_free(packet);
-  if(result)
-    return result;
-  if(nwritten != header_len + len)
-    return CURLE_SEND_ERROR;
-  *pnwritten = len;
-  return CURLE_OK;
-}
-
-/* curl-impersonate: strip SOCKS5 UDP headers before passing QUIC payloads
- * upward. */
-static CURLcode socks_proxy_cf_recv(struct Curl_cfilter *cf,
-                                    struct Curl_easy *data,
-                                    char *buf, size_t len, size_t *pnread)
-{
-  struct socks_ctx *sx = cf->ctx;
-  const size_t max_header = SOCKS5_HEADER_LEN + 1 + 255 + SOCKS5_PORT_LEN;
-  unsigned char *packet;
-  size_t packet_len;
-  size_t addrlen;
-  size_t offset;
-  size_t nread = 0;
-  CURLcode result;
-
-  *pnread = 0;
-  if(!sx || !sx->udp_associate)
-    return Curl_cf_def_recv(cf, data, buf, len, pnread);
-  if(len > SIZE_MAX - max_header)
-    return CURLE_OUT_OF_MEMORY;
-  packet_len = len + max_header;
-  packet = curlx_malloc(packet_len);
-  if(!packet)
-    return CURLE_OUT_OF_MEMORY;
-
-  result = cf->next->cft->do_recv(cf->next, data, (char *)packet,
-                                  packet_len, &nread);
-  if(result)
-    goto out;
-  if(nread < SOCKS5_HEADER_LEN || packet[0] || packet[1] || packet[2]) {
-    result = CURLE_RECV_ERROR;
-    goto out;
-  }
-
-  offset = SOCKS5_HEADER_LEN;
-  switch(packet[3]) {
-  case SOCKS5_ATYP_IPV4:
-    addrlen = SOCKS5_IPV4_LEN;
-    break;
-#ifdef USE_IPV6
-  case SOCKS5_ATYP_IPV6:
-    addrlen = SOCKS5_IPV6_LEN;
-    break;
-#endif
-  case SOCKS5_ATYP_DOMAIN:
-    if(nread < SOCKS5_HEADER_LEN + 1) {
-      result = CURLE_RECV_ERROR;
-      goto out;
-    }
-    addrlen = 1 + packet[SOCKS5_HEADER_LEN];
-    break;
-  default:
-    result = CURLE_RECV_ERROR;
-    goto out;
-  }
-  if(nread < offset + addrlen + SOCKS5_PORT_LEN) {
-    result = CURLE_RECV_ERROR;
-    goto out;
-  }
-
-  /* For socks5h with a domain target, leave udp_peer_set false so the socket
-   * filter reports the relay as QUIC's network peer. For locally resolved
-   * targets and IP literals, cache the source address from the UDP header. */
-  if((packet[3] == SOCKS5_ATYP_IPV4
-#ifdef USE_IPV6
-      || packet[3] == SOCKS5_ATYP_IPV6
-#endif
-     ) &&
-     sx->udp_dest_atyp != SOCKS5_ATYP_DOMAIN) {
-    int port = (int)((packet[offset + addrlen] << 8) |
-                     packet[offset + addrlen + 1]);
-#ifdef USE_IPV6
-    socks5_udp_set_peer(sx,
-                        packet[3] == SOCKS5_ATYP_IPV4 ? AF_INET : AF_INET6,
-                        &packet[offset], port);
-#else
-    socks5_udp_set_peer(sx, AF_INET, &packet[offset], port);
-#endif
-  }
-
-  offset += addrlen + SOCKS5_PORT_LEN;
-  if(nread > offset) {
-    size_t payload_len = nread - offset;
-    if(payload_len > len)
-      payload_len = len;
-    memcpy(buf, &packet[offset], payload_len);
-    *pnread = payload_len;
-  }
-
-out:
-  curlx_free(packet);
   return result;
 }
 
@@ -1738,7 +1312,7 @@ static CURLcode socks_cf_adjust_pollset(struct Curl_cfilter *cf,
   if(!cf->connected && sx) {
     /* If we are not connected, the filter below is and has nothing
      * to wait on, we determine what to wait for. */
-    curl_socket_t sock = Curl_conn_cf_get_socket(cf, data);
+    curl_socket_t sock = cf->chain->sock;
     switch(sx->state) {
     case SOCKS4_ST_SEND:
     case SOCKS5_ST_REQ0_SEND:
@@ -1759,7 +1333,8 @@ static CURLcode socks_cf_adjust_pollset(struct Curl_cfilter *cf,
 static void socks_proxy_cf_destroy(struct Curl_cfilter *cf,
                                    struct Curl_easy *data)
 {
-  socks_proxy_ctx_free(cf->ctx, data);
+  (void)data;
+  socks_proxy_ctx_free(cf->ctx);
   cf->ctx = NULL;
 }
 
@@ -1770,14 +1345,6 @@ static CURLcode socks_cf_query(struct Curl_cfilter *cf,
   struct socks_ctx *sx = cf->ctx;
 
   switch(query) {
-  case CF_QUERY_REMOTE_ADDR:
-    /* Return the target for local DNS/IP literals. For socks5h domain names,
-     * fall through so the UDP relay address is returned instead. */
-    if(sx && sx->udp_associate && sx->udp_peer_set) {
-      *((const struct Curl_sockaddr_ex **)pres2) = &sx->udp_peer_addr;
-      return CURLE_OK;
-    }
-    break;
   case CF_QUERY_HOST_PORT:
     if(sx) {
       *pres1 = sx->dest->port;
@@ -1808,29 +1375,18 @@ struct Curl_cftype Curl_cft_socks_proxy = {
   Curl_cf_def_shutdown,
   socks_cf_adjust_pollset,
   Curl_cf_def_data_pending,
-  socks_proxy_cf_send,
-  socks_proxy_cf_recv,
+  Curl_cf_def_send,
+  Curl_cf_def_recv,
   Curl_cf_def_cntrl,
   Curl_cf_def_conn_is_alive,
   Curl_cf_def_conn_keep_alive,
   socks_cf_query,
 };
 
-bool Curl_cf_socks_proxy_is_udp_associate(struct Curl_cfilter *cf)
-{
-  for(; cf; cf = cf->next) {
-    if(cf->cft == &Curl_cft_socks_proxy) {
-      struct socks_ctx *sx = cf->ctx;
-      return sx && sx->udp_associate;
-    }
-  }
-  return FALSE;
-}
-
 CURLcode Curl_cf_socks_proxy_insert_after(struct Curl_cfilter *cf_at,
                                           struct Curl_easy *data,
+                                          struct Curl_peer *peer,
                                           struct Curl_peer *dest,
-                                          uint8_t transport,
                                           uint8_t ip_version,
                                           uint8_t proxy_type,
                                           struct Curl_creds *creds)
@@ -1860,13 +1416,6 @@ CURLcode Curl_cf_socks_proxy_insert_after(struct Curl_cfilter *cf_at,
     failf(data, "unknown proxytype %d option given", proxy_type);
     return CURLE_COULDNT_CONNECT;
   }
-  if((transport == TRNSPRT_QUIC) &&
-     !cf_at->conn->http_proxy.peer &&
-     (proxy_type != CURLPROXY_SOCKS5) &&
-     (proxy_type != CURLPROXY_SOCKS5_HOSTNAME)) {
-    failf(data, "SOCKS UDP ASSOCIATE requires SOCKS5");
-    return CURLE_UNSUPPORTED_PROTOCOL;
-  }
 
   /* NUL byte already part of struct size */
   ctx = curlx_calloc(1, sizeof(*ctx));
@@ -1874,14 +1423,10 @@ CURLcode Curl_cf_socks_proxy_insert_after(struct Curl_cfilter *cf_at,
     return CURLE_OUT_OF_MEMORY;
   }
 
+  Curl_peer_link(&ctx->peer, peer);
   Curl_peer_link(&ctx->dest, dest);
   ctx->ip_version = ip_version;
   ctx->proxy_type = proxy_type;
-  /* curl-impersonate: QUIC through a direct SOCKS proxy uses UDP ASSOCIATE.
-   * A nested HTTP proxy continues through its TCP CONNECT path. */
-  ctx->udp_associate =
-    (transport == TRNSPRT_QUIC) &&
-    !cf_at->conn->http_proxy.peer;
   ctx->resolve_local = resolve_local;
   Curl_creds_link(&ctx->creds, creds);
   Curl_bufq_init2(&ctx->iobuf, SOCKS_CHUNK_SIZE, SOCKS_CHUNKS,
@@ -1891,14 +1436,12 @@ CURLcode Curl_cf_socks_proxy_insert_after(struct Curl_cfilter *cf_at,
   if(!result) {
     Curl_conn_cf_insert_after(cf_at, cf);
     if(ctx->resolve_local) {
-      result = Curl_conn_dns_add_addr_resolve(data, cf_at->conn,
-                                              cf_at->sockindex,
-                                              ctx->dest, dns_queries,
-                                              TRNSPRT_TCP);
+      result = Curl_dns_cf_add_addr_resolve(data, cf_at, ctx->dest,
+                                            dns_queries, TRNSPRT_TCP);
     }
   }
   else
-    socks_proxy_ctx_free(ctx, data);
+    socks_proxy_ctx_free(ctx);
   return result;
 }
 
