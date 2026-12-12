@@ -1,4 +1,4 @@
-# The mini fork's defaults: static libcurl, HTTP only, no tool, docs, install or optional libraries; Schannel on Windows
+# The mini fork's defaults: static libcurl, HTTP and WebSocket only, no tool, docs, install or optional libraries; Schannel on Windows
 # and OpenSSL elsewhere. Normal variables stay in curl's directory scope and win over option() (CMP0077).
 set(BUILD_SHARED_LIBS OFF)
 set(BUILD_STATIC_LIBS ON)
@@ -10,7 +10,7 @@ set(ENABLE_CURL_MANUAL OFF)
 set(CURL_DISABLE_INSTALL ON)
 set(CMAKE_DISABLE_FIND_PACKAGE_Perl ON)
 set(PICKY_COMPILER OFF)
-foreach(protocol DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP WEBSOCKETS)
+foreach(protocol DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP)
   set(CURL_DISABLE_${protocol} ON)
 endforeach()
 set(USE_NGHTTP2 OFF)
