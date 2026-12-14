@@ -1594,15 +1594,21 @@ static CURLcode ws_enc_write_payload(struct ws_encoder *enc,
 {
   CURLcode result;
   size_t len, remain;
+  size_t limit = out->chunk_size * out->max_chunks;
+  size_t used = Curl_bufq_len(out);
 
   *pnwritten = 0;
-  if(Curl_bufq_is_full(out))
+  /* `out` has a soft limit for heads and control frames. Payload stays
+   * within it, the rest is encoded when `out` has been flushed. */
+  if(Curl_bufq_is_full(out) || used >= limit)
     return CURLE_AGAIN;
 
   len = buflen;
   remain = curlx_sotouz_range(enc->payload_remain, 0, SIZE_MAX);
   if(remain < len)
     len = remain;
+  if(len > limit - used)
+    len = limit - used;
 
   result = ws_enc_mask_write(enc->mask, &enc->xori, buf, len, out,
                              pnwritten);
@@ -1976,6 +1982,12 @@ static CURLcode ws_enc_send(struct Curl_easy *data,
         size_t flushed = ws->sendbuf_payload - unsent;
         *pnsent += flushed;
         ws->sendbuf_payload -= flushed;
+        ws->send_unreported = FALSE;
+        return CURLE_OK;
+      }
+      else if(*pnsent) {
+        /* blocked after an earlier pass of the payload went out. What this
+         * pass encoded is reported by the next call. */
         ws->send_unreported = FALSE;
         return CURLE_OK;
       }
