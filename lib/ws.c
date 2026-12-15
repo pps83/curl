@@ -1691,7 +1691,7 @@ static CURLcode ws_pmd_start(struct Curl_easy *data, struct websocket *ws,
   if(ws->input_active || ws->finishing || ws->send_credit ||
      ws->send_waiting || len < 0)
     return CURLE_BAD_FUNCTION_ARGUMENT;
-  result = ws_frame_flags2firstbyte(data, flags, ws->message_active,
+  result = ws_frame_flags2firstbyte(data, flags, (bool)ws->message_active,
                                     &firstbyte);
   if(result)
     return result;
