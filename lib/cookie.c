@@ -1817,16 +1817,32 @@ error:
 
 /* keep this function read-only, do not modify the source list */
 
+static int cookie_sort_oldest_first(const void *p1, const void *p2)
+{
+  const struct Cookie *c1 = *(const struct Cookie * const *)p1;
+  const struct Cookie *c2 = *(const struct Cookie * const *)p2;
+
+  return (c1->creationtime > c2->creationtime) -
+         (c1->creationtime < c2->creationtime);
+}
+
 static struct curl_slist *cookie_list(const struct Curl_easy *data)
 {
   struct curl_slist *list = NULL;
   struct curl_slist *beg;
   struct curl_slist **tail = &list;
   unsigned int i;
+  size_t j;
+  size_t nvalid = 0;
+  struct Cookie **array;
   struct Curl_llist_node *n;
   curl_off_t now;
 
   if(!data->cookies || (data->cookies->numcookies == 0))
+    return NULL;
+
+  array = curlx_calloc(data->cookies->numcookies, sizeof(struct Cookie *));
+  if(!array)
     return NULL;
 
   now = (curl_off_t)time(NULL);
@@ -1835,25 +1851,36 @@ static struct curl_slist *cookie_list(const struct Curl_easy *data)
     for(n = Curl_llist_head(&data->cookies->cookielist[i]); n;
         n = Curl_node_next(n)) {
       struct Cookie *c = Curl_node_elem(n);
-      char *line;
       if((c->expires && (c->expires < now)) || !c->domain || !c->domain[0])
         continue;
-      line = get_netscape_format(c);
-      if(!line) {
-        curl_slist_free_all(list);
-        return NULL;
-      }
-      beg = Curl_slist_append_nodup(NULL, line);
-      if(!beg) {
-        curlx_free(line);
-        curl_slist_free_all(list);
-        return NULL;
-      }
-      *tail = beg;
-      tail = &beg->next;
+      array[nvalid++] = c;
     }
   }
 
+  /* Older cookies are sent first, and a cookie added from this list is newer
+   * than the ones added before it: listed oldest first, the cookies are sent
+   * in the same order after the list is loaded again. */
+  qsort(array, nvalid, sizeof(struct Cookie *), cookie_sort_oldest_first);
+
+  for(j = 0; j < nvalid; j++) {
+    char *line = get_netscape_format(array[j]);
+    if(!line) {
+      curl_slist_free_all(list);
+      list = NULL;
+      break;
+    }
+    beg = Curl_slist_append_nodup(NULL, line);
+    if(!beg) {
+      curlx_free(line);
+      curl_slist_free_all(list);
+      list = NULL;
+      break;
+    }
+    *tail = beg;
+    tail = &beg->next;
+  }
+
+  curlx_free(array);
   return list;
 }
 
